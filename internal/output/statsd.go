@@ -3,6 +3,7 @@ package output
 import (
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
@@ -26,9 +27,9 @@ type statsdGauge struct {
 	tags  []string
 }
 
-func newStatsdPublisher(cfg Config, settingKey Name, buildGauges func(prober.Result) []statsdGauge, options ...statsd.Option) (publisher, error) {
+func newStatsdPublisher(addr string, buildGauges func(prober.Result) []statsdGauge, options ...statsd.Option) (publisher, error) {
 	p := &statsdPublisher{buildGauges: buildGauges}
-	c, err := statsd.New(cfg.Settings[settingKey].Value, append(options, statsd.WithErrorHandler(p.recordError))...)
+	c, err := statsd.New(addr, append(options, statsd.WithErrorHandler(p.recordError))...)
 	if err != nil {
 		return nil, err
 	}
@@ -36,12 +37,12 @@ func newStatsdPublisher(cfg Config, settingKey Name, buildGauges func(prober.Res
 	return p, nil
 }
 
-func newDatadogPublisher(cfg Config) (publisher, error) {
-	return newStatsdPublisher(cfg, outputStatsdDatadog, datadogGauges, statsd.WithNamespace("custom_monitoring."))
+func newDatadogPublisher(_ io.Writer, addr string) (publisher, error) {
+	return newStatsdPublisher(addr, datadogGauges, statsd.WithNamespace("custom_monitoring."))
 }
 
-func newGCPPublisher(cfg Config) (publisher, error) {
-	return newStatsdPublisher(cfg, outputStatsdGCP, gcpGauges)
+func newGCPPublisher(_ io.Writer, addr string) (publisher, error) {
+	return newStatsdPublisher(addr, gcpGauges)
 }
 
 func (p *statsdPublisher) Publish(res prober.Result) error {

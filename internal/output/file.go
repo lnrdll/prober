@@ -2,6 +2,7 @@ package output
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"time"
 
@@ -12,8 +13,8 @@ type filePublisher struct {
 	file *os.File
 }
 
-func newFilePublisher(cfg Config) (publisher, error) {
-	f, err := os.OpenFile(cfg.Settings[outputFile].Value, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+func newFilePublisher(_ io.Writer, path string) (publisher, error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return nil, err
 	}

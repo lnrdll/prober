@@ -2,6 +2,7 @@ package output
 
 import (
 	"context"
+	"io"
 	"log/slog"
 
 	"github.com/lnrdll/prober/internal/prober"
@@ -11,8 +12,8 @@ type stdoutPublisher struct {
 	logger *slog.Logger
 }
 
-func newStdoutPublisher(cfg Config) (publisher, error) {
-	return &stdoutPublisher{logger: slog.New(slog.NewJSONHandler(cfg.Writer, nil))}, nil
+func newStdoutPublisher(w io.Writer, _ string) (publisher, error) {
+	return &stdoutPublisher{logger: slog.New(slog.NewJSONHandler(w, nil))}, nil
 }
 
 func (p *stdoutPublisher) Publish(res prober.Result) error {

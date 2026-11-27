@@ -9,23 +9,21 @@ import (
 	"strings"
 
 	"github.com/lnrdll/prober/internal/prober"
+	"github.com/spf13/pflag"
 )
 
-// Setting is an output's flag value and whether the user set it.
-type Setting struct {
-	Value string
-	Set   bool
-}
+const (
+	defaultFilePath   = "prober.log"
+	defaultJUnitPath  = "prober.xml"
+	defaultStatsDAddr = "127.0.0.1:8125"
 
-// Config is everything Open needs to start the selected outputs.
-type Config struct {
-	// Selections holds the raw -o values.
-	Selections []string
-	// Writer receives stdout JSON lines and the summary. Nil means os.Stdout.
-	Writer io.Writer
-	// Settings holds optional per-output settings keyed by output name.
-	Settings map[Name]Setting
-}
+	outputSummary       = "summary"
+	outputJunit         = "junit"
+	outputStdout        = "stdout"
+	outputFile          = "file"
+	outputStatsdDatadog = "statsd-datadog"
+	outputStatsdGCP     = "statsd-gcp"
+)
 
 type publisher interface {
 	Publish(res prober.Result) error
@@ -36,7 +34,7 @@ type summaryPublisher interface {
 	PublishSummary(summary prober.Summary) error
 }
 
-type constructorFunc func(cfg Config) (publisher, error)
+type constructorFunc func(w io.Writer, setting string) (publisher, error)
 
 type settingSpec struct {
 	defaultValue string
@@ -44,7 +42,7 @@ type settingSpec struct {
 }
 
 type catalogEntry struct {
-	name      Name
+	name      string
 	construct constructorFunc
 	setting   *settingSpec
 }
@@ -93,13 +91,133 @@ var catalog = []catalogEntry{
 	},
 }
 
-func findCatalogEntry(name Name) (catalogEntry, bool) {
+func findCatalogEntry(name string) (catalogEntry, bool) {
 	for _, entry := range catalog {
 		if entry.name == name {
 			return entry, true
 		}
 	}
 	return catalogEntry{}, false
+}
+
+func allowedOutputs() string {
+	names := make([]string, 0, len(catalog))
+	for _, entry := range catalog {
+		names = append(names, entry.name)
+	}
+	return strings.Join(names, ", ")
+}
+
+func invalidOutputError(value string) error {
+	return fmt.Errorf("invalid output %q (allowed: %s)", value, allowedOutputs())
+}
+
+func parseSelections(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+
+	selected := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, value := range raw {
+		name := strings.TrimSpace(value)
+		if _, ok := findCatalogEntry(name); !ok {
+			return nil, invalidOutputError(value)
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		selected = append(selected, name)
+	}
+
+	return selected, nil
+}
+
+// Flags holds the output selection and setting flags bound to a FlagSet.
+type Flags struct {
+	fs         *pflag.FlagSet
+	selections []string
+	settings   map[string]*string
+}
+
+// BindFlags registers the output selection and setting flags on fs and returns
+// a handle that opens the selected outputs after flag parsing.
+func BindFlags(fs *pflag.FlagSet) *Flags {
+	f := &Flags{
+		fs:       fs,
+		settings: make(map[string]*string),
+	}
+	fs.StringArrayVarP(&f.selections, "output", "o", nil, "Enable an output backend (repeatable): "+allowedOutputs())
+	for _, entry := range catalog {
+		if entry.setting == nil {
+			continue
+		}
+		var value string
+		f.settings[entry.name] = &value
+		fs.StringVar(&value, entry.name, entry.setting.defaultValue, entry.setting.description)
+	}
+	return f
+}
+
+// Open validates the bound flags, applies defaults, and starts every selected
+// output, or stdout alone when nothing is selected. If an output fails to
+// start, Open closes the ones it already started and reports both.
+func (f *Flags) Open(w io.Writer) (*Outputs, error) {
+	return f.openWith(w, nil)
+}
+
+func (f *Flags) openWith(w io.Writer, overrides map[string]constructorFunc) (*Outputs, error) {
+	selected, err := parseSelections(f.selections)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.validateSettings(selected); err != nil {
+		return nil, err
+	}
+	if w == nil {
+		w = os.Stdout
+	}
+	if len(selected) == 0 {
+		selected = []string{outputStdout}
+	}
+
+	o := &Outputs{failures: newFailures(selected)}
+	for _, name := range selected {
+		construct := overrides[name]
+		if construct == nil {
+			entry, _ := findCatalogEntry(name)
+			construct = entry.construct
+		}
+		var setting string
+		if ptr := f.settings[name]; ptr != nil {
+			setting = *ptr
+		}
+		pub, err := construct(w, setting)
+		if err != nil {
+			o.failures.record(name, opInit, err)
+			o.closeAll()
+			return nil, o.failures.report()
+		}
+		o.adapters = append(o.adapters, namedPublisher{name: name, pub: pub})
+	}
+	return o, nil
+}
+
+func (f *Flags) validateSettings(selected []string) error {
+	for _, entry := range catalog {
+		if entry.setting == nil {
+			continue
+		}
+		isSelected := slices.Contains(selected, entry.name)
+		if !isSelected && f.fs.Changed(entry.name) {
+			return fmt.Errorf("--%s requires -o %s", entry.name, entry.name)
+		}
+		if isSelected && *f.settings[entry.name] == "" {
+			return fmt.Errorf("--%s is required when -o %s is set", entry.name, entry.name)
+		}
+	}
+	return nil
 }
 
 // Outputs publishes results to every started adapter and keeps their failures
@@ -110,48 +228,8 @@ type Outputs struct {
 }
 
 type namedPublisher struct {
-	name Name
+	name string
 	pub  publisher
-}
-
-// Open validates the selection, applies defaults and starts every selected
-// output, or stdout alone when nothing is selected. If an output fails to
-// start, Open closes the ones it already started and reports both.
-func Open(cfg Config) (*Outputs, error) {
-	return openWith(cfg, nil)
-}
-
-func openWith(cfg Config, overrides map[Name]constructorFunc) (*Outputs, error) {
-	selected, err := parseSelections(cfg.Selections)
-	if err != nil {
-		return nil, err
-	}
-	if cfg, err = applySettings(cfg, selected); err != nil {
-		return nil, err
-	}
-	if cfg.Writer == nil {
-		cfg.Writer = os.Stdout
-	}
-	if len(selected) == 0 {
-		selected = []Name{outputStdout}
-	}
-
-	o := &Outputs{failures: newFailures(selected)}
-	for _, name := range selected {
-		construct := overrides[name]
-		if construct == nil {
-			entry, _ := findCatalogEntry(name)
-			construct = entry.construct
-		}
-		pub, err := construct(cfg)
-		if err != nil {
-			o.failures.record(name, opInit, err)
-			o.closeAll()
-			return nil, o.failures.report()
-		}
-		o.adapters = append(o.adapters, namedPublisher{name: name, pub: pub})
-	}
-	return o, nil
 }
 
 // Publish sends res to every output and records each failure.
@@ -186,67 +264,6 @@ func (o *Outputs) closeAll() {
 	o.adapters = nil
 }
 
-// UnselectedSettingError reports that a setting was provided for an output that
-// was not selected.
-type UnselectedSettingError struct {
-	Output Name
-}
-
-func (e UnselectedSettingError) Error() string {
-	return fmt.Sprintf("setting for output %q requires selecting %q", e.Output, e.Output)
-}
-
-// EmptySettingError reports that a selected output received an explicitly empty
-// setting value.
-type EmptySettingError struct {
-	Output Name
-}
-
-func (e EmptySettingError) Error() string {
-	return fmt.Sprintf("setting for output %q cannot be empty", e.Output)
-}
-
-// applySettings validates Config.Settings without mutating the caller's map,
-// checks each configurable output's setting against the selection, and fills
-// in the default for a selected output whose setting is unset and empty.
-func applySettings(cfg Config, selected []Name) (Config, error) {
-	var invalid []Name
-	for name := range cfg.Settings {
-		entry, ok := findCatalogEntry(name)
-		if !ok || entry.setting == nil {
-			invalid = append(invalid, name)
-		}
-	}
-	if len(invalid) > 0 {
-		slices.Sort(invalid)
-		name := invalid[0]
-		if _, ok := findCatalogEntry(name); !ok {
-			return Config{}, invalidOutputError(string(name))
-		}
-		return Config{}, fmt.Errorf("output %q takes no setting", name)
-	}
-
-	resolved := make(map[Name]Setting, len(cfg.Settings))
-	for _, entry := range catalog {
-		if entry.setting == nil {
-			continue
-		}
-		s := cfg.Settings[entry.name]
-		isSelected := slices.Contains(selected, entry.name)
-		switch {
-		case !isSelected && s.Set:
-			return Config{}, UnselectedSettingError{Output: entry.name}
-		case isSelected && s.Value == "" && !s.Set:
-			s.Value = entry.setting.defaultValue
-		case isSelected && s.Value == "":
-			return Config{}, EmptySettingError{Output: entry.name}
-		}
-		resolved[entry.name] = s
-	}
-	cfg.Settings = resolved
-	return cfg, nil
-}
-
 type operation int
 
 const (
@@ -262,7 +279,7 @@ func (op operation) String() string {
 }
 
 type failureKey struct {
-	name Name
+	name string
 	op   operation
 }
 
@@ -273,15 +290,15 @@ type failure struct {
 
 // failures counts errors per output and operation and keeps the first one.
 type failures struct {
-	order []Name
+	order []string
 	byKey map[failureKey]*failure
 }
 
-func newFailures(order []Name) failures {
+func newFailures(order []string) failures {
 	return failures{order: order, byKey: make(map[failureKey]*failure)}
 }
 
-func (f *failures) record(name Name, op operation, err error) {
+func (f *failures) record(name string, op operation, err error) {
 	key := failureKey{name: name, op: op}
 	if entry, ok := f.byKey[key]; ok {
 		entry.count++

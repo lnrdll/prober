@@ -12,8 +12,8 @@ type summaryOutput struct {
 	writer io.Writer
 }
 
-func newSummaryOutput(cfg Config) (publisher, error) {
-	return &summaryOutput{writer: cfg.Writer}, nil
+func newSummaryOutput(w io.Writer, _ string) (publisher, error) {
+	return &summaryOutput{writer: w}, nil
 }
 
 func (s *summaryOutput) Publish(prober.Result) error { return nil }

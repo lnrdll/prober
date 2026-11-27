@@ -2,6 +2,7 @@ package output
 
 import (
 	"encoding/xml"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,8 +45,8 @@ type junitSkipped struct {
 	Message string `xml:"message,attr,omitempty"`
 }
 
-func newJUnitOutput(cfg Config) (publisher, error) {
-	return &junitOutput{path: cfg.Settings[outputJunit].Value}, nil
+func newJUnitOutput(_ io.Writer, path string) (publisher, error) {
+	return &junitOutput{path: path}, nil
 }
 
 func (j *junitOutput) Publish(prober.Result) error { return nil }
