@@ -3,22 +3,50 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/lnrdll/prober/internal/buildinfo"
-
 	"github.com/spf13/cobra"
 )
 
-func newVersionCmd() *cobra.Command {
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
+type buildInfo struct {
+	version string
+	commit  string
+	date    string
+}
+
+func currentBuildInfo() buildInfo {
+	return buildInfo{
+		version: version,
+		commit:  commit,
+		date:    date,
+	}
+}
+
+func (b buildInfo) String() string {
+	v := b.version
+	if v == "" {
+		v = "dev"
+	}
+	if isKnownBuildField(b.commit) && isKnownBuildField(b.date) {
+		return fmt.Sprintf("prober %s (%s %s)", v, b.commit, b.date)
+	}
+	return fmt.Sprintf("prober %s", v)
+}
+
+func isKnownBuildField(value string) bool {
+	return value != "" && value != "none" && value != "unknown"
+}
+
+func newVersionCmd(info buildInfo) *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print the prober version",
 		Run: func(cmd *cobra.Command, args []string) {
-			if buildinfo.Commit != "none" && buildinfo.Date != "unknown" {
-				cmd.Println(fmt.Sprintf("prober %s (%s %s)", buildinfo.Version, buildinfo.Commit, buildinfo.Date))
-				return
-			}
-
-			cmd.Println(fmt.Sprintf("prober %s", buildinfo.Version))
+			cmd.Println(info.String())
 		},
 	}
 }

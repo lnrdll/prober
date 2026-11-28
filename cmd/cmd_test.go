@@ -20,7 +20,7 @@ import (
 // stdout and the error it returned.
 func executeRoot(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := newRootCmd(prober.Runner{Jitter: func() time.Duration { return 0 }})
+	root := newRootCmd(prober.Runner{Jitter: func() time.Duration { return 0 }}, currentBuildInfo())
 	out := &bytes.Buffer{}
 	root.SetArgs(args)
 	root.SetOut(out)

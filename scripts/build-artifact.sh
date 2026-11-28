@@ -23,14 +23,14 @@ fi
 
 COMMIT="${COMMIT:-${GITHUB_SHA:-}}"
 if [[ -z "${COMMIT}" ]]; then
-	COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)"
+	COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short=7 HEAD 2>/dev/null || echo none)"
 else
 	COMMIT="${COMMIT:0:7}"
 fi
 
 DATE="${DATE:-$(date -u '+%Y-%m-%d %H:%M:%S UTC')}"
 
-LDFLAGS_DEFAULT="-s -w -X 'github.com/lnrdll/prober/internal/buildinfo.Version=${VERSION}' -X 'github.com/lnrdll/prober/internal/buildinfo.Commit=${COMMIT}' -X 'github.com/lnrdll/prober/internal/buildinfo.Date=${DATE}'"
+LDFLAGS_DEFAULT="-s -w -X 'github.com/lnrdll/prober/cmd.version=${VERSION}' -X 'github.com/lnrdll/prober/cmd.commit=${COMMIT}' -X 'github.com/lnrdll/prober/cmd.date=${DATE}'"
 LDFLAGS="${LDFLAGS:-${LDFLAGS_DEFAULT}}"
 
 case "${GOOS}" in

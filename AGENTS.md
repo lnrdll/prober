@@ -94,7 +94,7 @@ When you edit this file, a skill or any document an agent reads: cache only what
 
 # This repository
 
-`prober` is a single-module Go CLI with `main.go` at the repository root, Cobra commands in `cmd`, and domain packages in `internal/prober`, `internal/output`, and `internal/buildinfo`. It has no long-running dev server or background worker.
+`prober` is a single-module Go CLI with `main.go` at the repository root, Cobra commands in `cmd`, and domain packages in `internal/prober` and `internal/output`. It has no long-running dev server or background worker.
 
 ## Tooling and checks
 
@@ -102,7 +102,7 @@ When you edit this file, a skill or any document an agent reads: cache only what
 - `.github/workflows/ci.yml` only runs `release-builds` on published releases and runs no tests or linters on pushes or pull requests. Local `mise` tasks are the only automated checks.
 - Run the CLI from the repository root with `go run main.go`. `mise run run` fails because `mise.toml` sets its working directory to `cmd` while `main.go` lives at the repository root.
 - `mise run clean` deletes `go.mod` and `go.sum` along with the module cache. Leave it alone unless you intend to reinitialize the module.
-- `scripts/build-artifact.sh` and `scripts/build-all.sh` build release archives and inject `internal/buildinfo` variables with linker flags.
+- `scripts/build-artifact.sh` and `scripts/build-all.sh` build release archives and inject `cmd.version`, `cmd.commit`, and `cmd.date` with linker flags.
 
 ## Architecture and package boundaries
 
@@ -114,7 +114,7 @@ When you edit this file, a skill or any document an agent reads: cache only what
 ## Testing
 
 - Package tests live beside the code in `cmd`, `internal/prober`, and `internal/output` and use `github.com/stretchr/testify`.
-- Existing tests in `cmd` and `internal/output` that mutate process-wide state (`t.Chdir`, `internal/buildinfo` globals) must stay serial. `internal/output` tests bind and parse flags on a `pflag.FlagSet` and inject fakes through unexported `(*Flags).openWith` rather than mutating globals. Isolate new CLI tests through `cmd.NewRootCmd` or `newRootCmd` with `SetOut` and `t.TempDir`.
+- Existing tests in `cmd` and `internal/output` that call `t.Chdir` mutate process-wide state and must stay serial. `cmd/version_test.go` injects build metadata through `newRootCmd` and runs in parallel without mutating package globals. `internal/output` tests bind and parse flags on a `pflag.FlagSet` and inject fakes through unexported `(*Flags).openWith` rather than mutating globals. Isolate new CLI tests through `cmd.NewRootCmd` or `newRootCmd` with `SetOut` and `t.TempDir`.
 - `internal/prober.Execute` sleeps for a random stagger up to 1500 milliseconds per enabled target by default. Tests pass `prober.Runner{Jitter: func() time.Duration { return 0 }}` and optional `Transport` and `Now` fakes to test through `Runner.Execute` without real-time waits.
 
 ## Commits and tracked build artifact
