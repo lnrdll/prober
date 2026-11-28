@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -328,6 +329,269 @@ func TestPrepare(t *testing.T) {
 `,
 				wantErr: `validate config: target "api": header name cannot be empty`,
 			},
+			{
+				name: "rejects header name with space",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      "X Bad": value
+`,
+				wantErr: `validate config: target "api": invalid header name "X Bad"`,
+			},
+			{
+				name: "rejects header name with leading or trailing space",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      " X-Test ": value
+`,
+				wantErr: `validate config: target "api": invalid header name " X-Test "`,
+			},
+			{
+				name: "rejects header name with RFC 9110 delimiter",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      "X-Test:Injected": value
+`,
+				wantErr: `validate config: target "api": invalid header name "X-Test:Injected"`,
+			},
+			{
+				name: "rejects header name with non-ASCII byte",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      "X-Café": value
+`,
+				wantErr: `validate config: target "api": invalid header name "X-Café"`,
+			},
+			{
+				name:     "rejects header value with NUL byte",
+				manifest: "targets:\n  - name: api\n    url: https://example.com\n    headers:\n      X-Test: \"bad\\0value\"\n",
+				wantErr:  `validate config: target "api": invalid header value for "X-Test"`,
+			},
+			{
+				name:     "rejects header value with backspace control byte 0x08",
+				manifest: "targets:\n  - name: api\n    url: https://example.com\n    headers:\n      X-Test: \"bad\\bvalue\"\n",
+				wantErr:  `validate config: target "api": invalid header value for "X-Test"`,
+			},
+			{
+				name:     "rejects header value with CR or LF control bytes",
+				manifest: "targets:\n  - name: api\n    url: https://example.com\n    headers:\n      X-Test: \"bad\\r\\nvalue\"\n",
+				wantErr:  `validate config: target "api": invalid header value for "X-Test"`,
+			},
+			{
+				name:     "rejects header value with 0x1f control byte",
+				manifest: "targets:\n  - name: api\n    url: https://example.com\n    headers:\n      X-Test: \"bad\\x1fvalue\"\n",
+				wantErr:  `validate config: target "api": invalid header value for "X-Test"`,
+			},
+			{
+				name:     "rejects header value with DEL byte 0x7f",
+				manifest: "targets:\n  - name: api\n    url: https://example.com\n    headers:\n      X-Test: \"bad\\x7fvalue\"\n",
+				wantErr:  `validate config: target "api": invalid header value for "X-Test"`,
+			},
+			{
+				name: "rejects case-colliding header names",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      X-Env: prod
+      x-env: staging
+`,
+				wantErr: `validate config: target "api": duplicate header name "X-Env"`,
+			},
+			{
+				name: "rejects case-colliding Host header names",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: one.example.com
+      host: two.example.com
+`,
+				wantErr: `validate config: target "api": duplicate header name "Host"`,
+			},
+			{
+				name: "rejects case-colliding User-Agent header names",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      User-Agent: one
+      user-agent: two
+`,
+				wantErr: `validate config: target "api": duplicate header name "User-Agent"`,
+			},
+			{
+				name: "rejects empty Host header",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: ""
+`,
+				wantErr: `validate config: target "api": Host header cannot be empty`,
+			},
+			{
+				name: "rejects empty lowercase host header",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      host: ""
+`,
+				wantErr: `validate config: target "api": Host header cannot be empty`,
+			},
+			{
+				name: "rejects Host header with whitespace",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "exa mple.com"
+`,
+				wantErr: `validate config: target "api": invalid Host header "exa mple.com"`,
+			},
+			{
+				name:     "rejects Host header with tab",
+				manifest: "targets:\n  - name: api\n    url: https://example.com\n    headers:\n      Host: \"example.com\\t\"\n",
+				wantErr:  `validate config: target "api": invalid Host header "example.com\t"`,
+			},
+			{
+				name: "rejects Host header with userinfo",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      HOST: user@example.com
+`,
+				wantErr: `validate config: target "api": invalid Host header "user@example.com"`,
+			},
+			{
+				name: "rejects Host header with path delimiter",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: example.com/path
+`,
+				wantErr: `validate config: target "api": invalid Host header "example.com/path"`,
+			},
+			{
+				name: "rejects Host header with query delimiter",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: example.com?a=1
+`,
+				wantErr: `validate config: target "api": invalid Host header "example.com?a=1"`,
+			},
+			{
+				name: "rejects Host header with fragment delimiter",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: example.com#frag
+`,
+				wantErr: `validate config: target "api": invalid Host header "example.com#frag"`,
+			},
+			{
+				name: "rejects Host header with unclosed IPv6 bracket",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "[::1"
+`,
+				wantErr: `validate config: target "api": invalid Host header "[::1"`,
+			},
+			{
+				name: "rejects Host header with unopened IPv6 bracket",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "::1]"
+`,
+				wantErr: `validate config: target "api": invalid Host header "::1]"`,
+			},
+			{
+				name: "rejects Host header with unbracketed IPv6 literal",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "::1"
+`,
+				wantErr: `validate config: target "api": invalid Host header "::1"`,
+			},
+			{
+				name: "rejects Host header with non-IPv6 literal inside brackets",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "[127.0.0.1]"
+`,
+				wantErr: `validate config: target "api": invalid Host header "[127.0.0.1]"`,
+			},
+			{
+				name: "rejects Host header with empty port",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "example.com:"
+`,
+				wantErr: `validate config: target "api": invalid Host header "example.com:"`,
+			},
+			{
+				name: "rejects Host header with port 0",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "example.com:0"
+`,
+				wantErr: `validate config: target "api": invalid Host header "example.com:0"`,
+			},
+			{
+				name: "rejects Host header with port above 65535",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "example.com:65536"
+`,
+				wantErr: `validate config: target "api": invalid Host header "example.com:65536"`,
+			},
+			{
+				name: "rejects IPv6 Host header with port above 65535",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: "[::1]:65536"
+`,
+				wantErr: `validate config: target "api": invalid Host header "[::1]:65536"`,
+			},
+			{
+				name: "rejects Host header with missing hostname before port",
+				manifest: `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Host: ":8080"
+`,
+				wantErr: `validate config: target "api": invalid Host header ":8080"`,
+			},
 		}
 
 		for _, tt := range tests {
@@ -353,14 +617,192 @@ func TestPrepare(t *testing.T) {
 
 	t.Run("validates disabled targets", func(t *testing.T) {
 		t.Parallel()
-		path := writeManifestFile(t, `targets:
+		tests := []struct {
+			name     string
+			manifest string
+			wantErr  string
+		}{
+			{
+				name: "lowercase method",
+				manifest: `targets:
   - name: disabled
     url: http://example.com
     method: get
     disabled: true
+`,
+				wantErr: `validate config: target "disabled": method must be uppercase`,
+			},
+			{
+				name: "invalid RFC 9110 header name",
+				manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    headers:
+      "X Bad": value
+`,
+				wantErr: `validate config: target "disabled": invalid header name "X Bad"`,
+			},
+			{
+				name:     "control-byte header value",
+				manifest: "targets:\n  - name: disabled\n    url: http://example.com\n    disabled: true\n    headers:\n      X-Test: \"bad\\nvalue\"\n",
+				wantErr:  `validate config: target "disabled": invalid header value for "X-Test"`,
+			},
+			{
+				name: "case-colliding header names",
+				manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    headers:
+      X-Env: prod
+      x-env: staging
+`,
+				wantErr: `validate config: target "disabled": duplicate header name "X-Env"`,
+			},
+			{
+				name: "empty Host header",
+				manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    headers:
+      host: ""
+`,
+				wantErr: `validate config: target "disabled": Host header cannot be empty`,
+			},
+			{
+				name: "invalid Host header",
+				manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    headers:
+      HOST: example.com/bad
+`,
+				wantErr: `validate config: target "disabled": invalid Host header "example.com/bad"`,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				_, err := Prepare(writeManifestFile(t, tt.manifest))
+				assert.EqualError(t, err, tt.wantErr)
+			})
+		}
+	})
+
+	t.Run("accepts valid Host header overrides", func(t *testing.T) {
+		t.Parallel()
+		for _, hostVal := range []string{
+			"example.com",
+			"example.com:1",
+			"example.com:65535",
+			"example.com.",
+			"127.0.0.1",
+			"127.0.0.1:8080",
+			"[::1]",
+			"[::1]:8443",
+			"[2001:db8::1]:443",
+		} {
+			t.Run(hostVal, func(t *testing.T) {
+				t.Parallel()
+				path := writeManifestFile(t, fmt.Sprintf("targets:\n  - name: api\n    url: https://example.com\n    headers:\n      host: %q\n", hostVal))
+				_, err := Prepare(path)
+				assert.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("rejects case-colliding header keys deterministically across runs", func(t *testing.T) {
+		t.Parallel()
+		path := writeManifestFile(t, `targets:
+  - name: api
+    url: https://example.com
+    headers:
+      Accept: application/json
+      X-Trace: abc
+      X-Env: prod
+      x-env: staging
+      Host: one.example.com
+      host: two.example.com
 `)
+		var firstErr string
+		for range 50 {
+			_, err := Prepare(path)
+			require.Error(t, err)
+			if firstErr == "" {
+				firstErr = err.Error()
+			}
+			assert.Equal(t, firstErr, err.Error())
+		}
+		assert.Contains(t, firstErr, "duplicate header name")
+	})
+
+	t.Run("normalizes valid header maps deterministically across runs", func(t *testing.T) {
+		t.Parallel()
+		type capturedRequest struct {
+			host       string
+			userAgent  string
+			accept     string
+			xCustom    string
+			xTab       string
+			xEmpty     string
+			xEmptySeen bool
+		}
+		var (
+			mu       sync.Mutex
+			captured []capturedRequest
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			emptyVals, emptySeen := r.Header["X-Empty"]
+			emptyVal := ""
+			if len(emptyVals) > 0 {
+				emptyVal = emptyVals[0]
+			}
+			mu.Lock()
+			captured = append(captured, capturedRequest{
+				host:       r.Host,
+				userAgent:  r.Header.Get("User-Agent"),
+				accept:     r.Header.Get("Accept"),
+				xCustom:    r.Header.Get("X-Custom"),
+				xTab:       r.Header.Get("X-Tab"),
+				xEmpty:     emptyVal,
+				xEmptySeen: emptySeen,
+			})
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(server.Close)
+
+		path := writeManifestFile(t, fmt.Sprintf("targets:\n  - name: api\n    url: %s\n    headers:\n      host: virtual.example.com:8080\n      user-agent: custom-probe/1.0\n      accept: application/json\n      x-custom: prod\n      x-tab: \"a\\tb\"\n      x-empty: \"\"\n", server.URL))
+
+		for range 25 {
+			summary := preparePathAndExecute(t, path)
+			assert.Equal(t, 1, summary.Passed)
+		}
+
+		require.Len(t, captured, 25)
+		want := capturedRequest{
+			host:       "virtual.example.com:8080",
+			userAgent:  "custom-probe/1.0",
+			accept:     "application/json",
+			xCustom:    "prod",
+			xTab:       "a\tb",
+			xEmpty:     "",
+			xEmptySeen: true,
+		}
+		for i, got := range captured {
+			assert.Equal(t, want, got, "run %d", i)
+		}
+	})
+
+	t.Run("accepts valid RFC 9110 header tokens and allowed header values", func(t *testing.T) {
+		t.Parallel()
+		path := writeManifestFile(t, "targets:\n  - name: api\n    url: https://example.com\n    headers:\n      \"!#$%&'*+-.^_`|~09AZaz\": \"ok\"\n      X-Tab: \"a\\tb\"\n      X-Empty: \"\"\n      X-Obs-Text: \"café\"\n")
 		_, err := Prepare(path)
-		assert.EqualError(t, err, `validate config: target "disabled": method must be uppercase`)
+		assert.NoError(t, err)
 	})
 
 	t.Run("returns validation errors before compiling", func(t *testing.T) {

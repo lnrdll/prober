@@ -131,7 +131,11 @@ Validation rules include:
 - `url` must be valid
 - `method` must be uppercase and supported
 - `timeout` and `retries` must be `>= 0`
-- header names cannot be empty
+- header names must be non-empty RFC 9110 tokens and must not collide case-insensitively within a target
+- header values cannot contain ASCII control bytes `0x00` through `0x08`, `0x0a` through `0x1f`, or `0x7f`; horizontal tabs and empty values on non-`Host` headers are allowed
+- a `Host` header override in any letter case must be a non-empty valid host or `host:port` authority with a port in `1` through `65535`
+- a `User-Agent` header in any letter case overrides the default `User-Agent: prober`
+- structural checks, including header rules, apply to both enabled and disabled targets
 
 ## Assertions
 

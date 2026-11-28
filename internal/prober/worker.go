@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -26,8 +25,7 @@ const (
 )
 
 var (
-	errSSRFBlocked         = errors.New("SSRF Alert: Request to Cloud Metadata Server explicitly blocked")
-	errNonRetryableRequest = errors.New("non-retryable request")
+	errSSRFBlocked = errors.New("SSRF Alert: Request to Cloud Metadata Server explicitly blocked")
 
 	blockedMetadataIPs = []netip.Addr{
 		netip.MustParseAddr("169.254.169.254"),
@@ -81,54 +79,54 @@ func (r Runner) Execute(ctx context.Context, plan Plan, publish func(Result)) Su
 	}
 
 	start := now()
-	summary := Summary{Total: len(plan.targets)}
+	summary := Summary{
+		Total:   plan.total,
+		Skipped: len(plan.skipped),
+	}
 
-	enabled := make([]preparedTarget, 0, len(plan.targets))
-	for _, target := range plan.targets {
-		if target.disabled {
-			summary.Skipped++
-			summary.SkippedResults = append(summary.SkippedResults, Result{
+	if len(plan.skipped) > 0 {
+		summary.SkippedResults = make([]Result, len(plan.skipped))
+		for i, target := range plan.skipped {
+			summary.SkippedResults[i] = Result{
 				Name:      target.name,
 				URL:       target.url,
 				Method:    target.method,
 				Timestamp: now(),
 				Tags:      target.tags,
-			})
-			continue
+			}
 		}
-		enabled = append(enabled, target)
 	}
 
-	if len(enabled) == 0 {
+	if len(plan.enabled) == 0 {
 		summary.Duration = now().Sub(start)
 		return summary
 	}
 
-	clients, cleanup := r.buildClients(enabled)
+	clients, cleanup := r.buildClients(plan.enabled)
 	defer cleanup()
 
 	workers := r.MaxConcurrency
 	if workers <= 0 {
 		workers = DefaultConcurrency
 	}
-	if workers > len(enabled) {
-		workers = len(enabled)
+	if workers > len(plan.enabled) {
+		workers = len(plan.enabled)
 	}
 
-	jobs := make(chan preparedTarget, len(enabled))
-	for _, target := range enabled {
+	jobs := make(chan preparedTarget, len(plan.enabled))
+	for _, target := range plan.enabled {
 		jobs <- target
 	}
 	close(jobs)
 
-	resultsChan := make(chan Result, len(enabled))
+	resultsChan := make(chan Result, len(plan.enabled))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for t := range jobs {
-				resultsChan <- runTarget(ctx, t, clients[targetClientKey(t)], now, jitter)
+				resultsChan <- runTarget(ctx, t, clients[t.clientKey], now, jitter)
 			}
 		}()
 	}
@@ -159,29 +157,6 @@ type clientKey struct {
 	serverName    string
 }
 
-func targetHostOverride(headers map[string]string) string {
-	var matchedKey, matchedVal string
-	for k, v := range headers {
-		if strings.EqualFold(k, "Host") && v != "" {
-			if matchedKey == "" || k < matchedKey {
-				matchedKey = k
-				matchedVal = v
-			}
-		}
-	}
-	return matchedVal
-}
-
-func targetClientKey(t preparedTarget) clientKey {
-	key := clientKey{sslSkipVerify: t.sslSkipVerify}
-	if t.parsedURL != nil && strings.EqualFold(t.parsedURL.Scheme, "https") {
-		if hostOverride := targetHostOverride(t.headers); hostOverride != "" {
-			key.serverName = extractServerName(hostOverride)
-		}
-	}
-	return key
-}
-
 func (r Runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Client, func()) {
 	clients := make(map[clientKey]*http.Client)
 	var ownedTransports []*http.Transport
@@ -199,13 +174,13 @@ func (r Runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Clie
 				Transport:     r.Transport,
 			}
 			for _, t := range targets {
-				clients[targetClientKey(t)] = shared
+				clients[t.clientKey] = shared
 			}
 			return clients, cleanup
 		}
 
 		for _, t := range targets {
-			key := targetClientKey(t)
+			key := t.clientKey
 			if _, exists := clients[key]; exists {
 				continue
 			}
@@ -228,7 +203,7 @@ func (r Runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Clie
 
 	dialContext := r.newSafeDialContext()
 	for _, t := range targets {
-		key := targetClientKey(t)
+		key := t.clientKey
 		if _, exists := clients[key]; exists {
 			continue
 		}
@@ -430,7 +405,7 @@ func probeTarget(ctx context.Context, t preparedTarget, client *http.Client, now
 		if ctx.Err() != nil {
 			return lastResult
 		}
-		if errors.Is(err, errSSRFBlocked) || errors.Is(err, errNonRetryableRequest) {
+		if errors.Is(err, errSSRFBlocked) {
 			return lastResult
 		}
 	}
@@ -458,16 +433,11 @@ func probeTargetOnce(ctx context.Context, t preparedTarget, client *http.Client,
 	req, err := http.NewRequestWithContext(reqCtx, t.method, t.url, bytes.NewBufferString(t.body))
 	if err != nil {
 		res.Error = err.Error()
-		return res, fmt.Errorf("%w: %w", errNonRetryableRequest, err)
+		return res, err
 	}
-	req.Header.Set("User-Agent", "prober")
-
-	for k, v := range t.headers {
-		req.Header.Set(k, v)
-	}
-
-	if hostOverride := targetHostOverride(t.headers); hostOverride != "" {
-		req.Host = hostOverride
+	req.Header = t.headers.Clone()
+	if t.host != "" {
+		req.Host = t.host
 	}
 
 	start := now()
@@ -549,11 +519,4 @@ func isBlockedMetadataIP(addr netip.Addr) bool {
 		}
 	}
 	return false
-}
-
-func extractServerName(host string) string {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		return h
-	}
-	return strings.Trim(host, "[]")
 }

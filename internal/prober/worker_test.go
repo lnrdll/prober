@@ -62,6 +62,124 @@ func TestProbeTarget(t *testing.T) {
 		assert.True(t, result.Up)
 	})
 
+	t.Run("allows case-insensitive User-Agent overrides and empty non-Host headers", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name          string
+			headerKey     string
+			headerVal     string
+			wantUserAgent string
+		}{
+			{
+				name:          "canonical User-Agent",
+				headerKey:     "User-Agent",
+				headerVal:     "custom-probe/1.0",
+				wantUserAgent: "custom-probe/1.0",
+			},
+			{
+				name:          "lowercase user-agent",
+				headerKey:     "user-agent",
+				headerVal:     "lower-probe/2.0",
+				wantUserAgent: "lower-probe/2.0",
+			},
+			{
+				name:          "uppercase USER-AGENT",
+				headerKey:     "USER-AGENT",
+				headerVal:     "upper-probe/3.0",
+				wantUserAgent: "upper-probe/3.0",
+			},
+			{
+				name:          "empty user-agent suppresses default",
+				headerKey:     "user-agent",
+				headerVal:     "",
+				wantUserAgent: "",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					gotUA           string
+					gotEmptyPresent bool
+					gotEmptyVal     string
+				)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotUA = r.Header.Get("User-Agent")
+					vals, ok := r.Header["X-Empty"]
+					gotEmptyPresent = ok
+					if len(vals) > 0 {
+						gotEmptyVal = vals[0]
+					}
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer server.Close()
+
+				result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+  - name: test
+    url: %s
+    headers:
+      %s: %q
+      x-empty: ""
+`, server.URL, tc.headerKey, tc.headerVal))
+				assert.Empty(t, result.Error)
+				assert.True(t, result.Up)
+				assert.Equal(t, tc.wantUserAgent, gotUA)
+				assert.True(t, gotEmptyPresent)
+				assert.Equal(t, "", gotEmptyVal)
+			})
+		}
+	})
+
+	t.Run("clones prepared headers per attempt and omits Host from request Header map", func(t *testing.T) {
+		t.Parallel()
+		var attempts atomic.Int32
+		runner := Runner{
+			Jitter: zeroJitter,
+			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				attempt := attempts.Add(1)
+				assert.Equal(t, "virtual.example.com:8080", r.Host)
+				assert.Nil(t, r.Header["Host"])
+				assert.Equal(t, "prober", r.Header.Get("User-Agent"))
+				assert.Equal(t, "alpha", r.Header.Get("X-Custom"))
+				assert.Empty(t, r.Header.Get("X-Mutated"))
+
+				// Mutate the outgoing request headers to prove each attempt gets a fresh clone.
+				r.Header.Set("X-Custom", "mutated")
+				r.Header.Set("X-Mutated", "yes")
+
+				status := http.StatusOK
+				if attempt == 1 {
+					status = http.StatusInternalServerError
+				}
+				return &http.Response{
+					StatusCode: status,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+		}
+
+		plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: test
+    url: http://example.com
+    retries: 1
+    headers:
+      host: virtual.example.com:8080
+      x-custom: alpha
+    assertions:
+      - status == 200
+`))
+		require.NoError(t, err)
+
+		for range 2 {
+			summary := runner.Execute(context.Background(), plan, nil)
+			require.Len(t, summary.Results, 1)
+			assert.True(t, summary.Results[0].Up)
+		}
+		assert.Equal(t, int32(3), attempts.Load())
+	})
+
 	t.Run("respects custom headers", func(t *testing.T) {
 		t.Parallel()
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -858,6 +976,67 @@ func TestProbeTarget(t *testing.T) {
 			assert.Equal(t, []string{"example.com", "example.com:8443"}, gotHosts)
 			assert.Equal(t, []string{"example.com", "example.com"}, gotSNIs)
 		})
+
+		t.Run("IP-literal https Host overrides share TLS connection with no-Host target", func(t *testing.T) {
+			t.Parallel()
+			var (
+				newConns atomic.Int32
+				requests atomic.Int32
+				mu       sync.Mutex
+				addrs    []string
+				gotHosts []string
+				gotSNIs  []string
+			)
+			tlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				mu.Lock()
+				addrs = append(addrs, r.RemoteAddr)
+				gotHosts = append(gotHosts, r.Host)
+				if r.TLS != nil {
+					gotSNIs = append(gotSNIs, r.TLS.ServerName)
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			tlsServer.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					newConns.Add(1)
+				}
+			}
+			tlsServer.StartTLS()
+			defer tlsServer.Close()
+
+			runner := Runner{
+				Jitter:         zeroJitter,
+				MaxConcurrency: 1,
+				Transport:      tlsServer.Client().Transport,
+			}
+			plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
+  - name: default-host
+    url: %s
+  - name: ipv4-host
+    url: %s
+    headers:
+      host: 127.0.0.1:8443
+  - name: ipv6-host
+    url: %s
+    headers:
+      HOST: "[::1]:8443"
+`, tlsServer.URL, tlsServer.URL, tlsServer.URL)))
+			require.NoError(t, err)
+
+			summary := runner.Execute(context.Background(), plan, nil)
+			assert.Equal(t, 3, summary.Passed)
+			assert.Equal(t, 0, summary.Failed)
+			assert.Equal(t, int32(3), requests.Load())
+			assert.Equal(t, int32(1), newConns.Load())
+			require.Len(t, addrs, 3)
+			assert.Equal(t, addrs[0], addrs[1])
+			assert.Equal(t, addrs[0], addrs[2])
+			assert.Equal(t, []string{"", "", ""}, gotSNIs)
+			assert.Equal(t, "127.0.0.1:8443", gotHosts[1])
+			assert.Equal(t, "[::1]:8443", gotHosts[2])
+		})
 	})
 
 	t.Run("retries until success", func(t *testing.T) {
@@ -1032,6 +1211,51 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 		assert.Equal(t, 2026, summary.Results[0].Timestamp.Year())
 		assert.Greater(t, summary.Results[0].LatencyMS, int64(0))
 		assert.Greater(t, summary.Duration, time.Duration(0))
+	})
+
+	t.Run("stamps skipped targets in manifest order using injected clock when all targets are disabled", func(t *testing.T) {
+		t.Parallel()
+		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		var ticks atomic.Int64
+		runner := Runner{
+			Jitter: zeroJitter,
+			Now: func() time.Time {
+				return base.Add(time.Duration(ticks.Add(1)) * 10 * time.Millisecond)
+			},
+		}
+
+		plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: first-skip
+    url: http://example.com/first
+    method: POST
+    disabled: true
+    tags:
+      env: prod
+  - name: second-skip
+    url: http://example.com/second
+    disabled: true
+`))
+		require.NoError(t, err)
+
+		var published int
+		summary := runner.Execute(context.Background(), plan, func(Result) {
+			published++
+		})
+		assert.Equal(t, 0, published)
+		assert.Equal(t, 2, summary.Total)
+		assert.Equal(t, 0, summary.Passed)
+		assert.Equal(t, 0, summary.Failed)
+		assert.Equal(t, 2, summary.Skipped)
+		assert.Empty(t, summary.Results)
+		require.Len(t, summary.SkippedResults, 2)
+		assert.Equal(t, "first-skip", summary.SkippedResults[0].Name)
+		assert.Equal(t, http.MethodPost, summary.SkippedResults[0].Method)
+		assert.Equal(t, map[string]string{"env": "prod"}, summary.SkippedResults[0].Tags)
+		assert.Equal(t, base.Add(20*time.Millisecond), summary.SkippedResults[0].Timestamp)
+		assert.Equal(t, "second-skip", summary.SkippedResults[1].Name)
+		assert.Equal(t, http.MethodGet, summary.SkippedResults[1].Method)
+		assert.Equal(t, base.Add(30*time.Millisecond), summary.SkippedResults[1].Timestamp)
+		assert.Equal(t, 30*time.Millisecond, summary.Duration)
 	})
 }
 

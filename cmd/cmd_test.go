@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -319,9 +320,14 @@ func TestLintCmd(t *testing.T) {
 }
 
 // TestRunAndLintRejectSameManifests checks that run and lint reject the same
-// bad manifest with the same error text.
+// bad manifest with the same error text before opening outputs or probing.
 func TestRunAndLintRejectSameManifests(t *testing.T) {
-	server := newTargetServer(t)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
 	tests := []struct {
 		name     string
@@ -345,6 +351,41 @@ func TestRunAndLintRejectSameManifests(t *testing.T) {
 			expected: `^validate config: target "test": method must be uppercase$`,
 		},
 		{
+			name:     "malformed RFC 9110 header name",
+			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    headers:\n      \"X Bad\": value\n",
+			expected: `^validate config: target "test": invalid header name "X Bad"$`,
+		},
+		{
+			name:     "control-byte header value",
+			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    headers:\n      X-Test: \"bad\\r\\nvalue\"\n",
+			expected: `^validate config: target "test": invalid header value for "X-Test"$`,
+		},
+		{
+			name:     "empty Host header override",
+			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    headers:\n      host: \"\"\n",
+			expected: `^validate config: target "test": Host header cannot be empty$`,
+		},
+		{
+			name:     "invalid Host header override",
+			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    headers:\n      Host: example.com/path\n",
+			expected: `^validate config: target "test": invalid Host header "example\.com/path"$`,
+		},
+		{
+			name:     "case-colliding header keys",
+			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    headers:\n      X-Env: prod\n      x-env: staging\n",
+			expected: `^validate config: target "test": duplicate header name "X-Env"$`,
+		},
+		{
+			name:     "case-colliding Host header keys",
+			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    headers:\n      Host: one.example.com\n      host: two.example.com\n",
+			expected: `^validate config: target "test": duplicate header name "Host"$`,
+		},
+		{
+			name:     "disabled target with malformed header",
+			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    disabled: true\n    headers:\n      Host: \"example.com:65536\"\n",
+			expected: `^validate config: target "test": invalid Host header "example\.com:65536"$`,
+		},
+		{
 			name:     "invalid CEL",
 			manifest: "targets:\n  - name: test\n    url: " + server.URL + "\n    assertions:\n      - status === 200\n",
 			expected: `^compile assertions: target "test" failed compiling assertion "status === 200": .*Syntax error`,
@@ -358,14 +399,16 @@ func TestRunAndLintRejectSameManifests(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "targets.yaml")
+			dir := t.TempDir()
+			path := filepath.Join(dir, "targets.yaml")
 			if tt.missing {
-				path = filepath.Join(t.TempDir(), "missing.yaml")
+				path = filepath.Join(dir, "missing.yaml")
 			} else {
 				require.NoError(t, os.WriteFile(path, []byte(tt.manifest), 0644))
 			}
+			outputPath := filepath.Join(dir, "prober.log")
 
-			runOut, runErr := executeRoot(t, "run", "-c", path, "-o", "summary")
+			runOut, runErr := executeRoot(t, "run", "-c", path, "-o", "summary", "-o", "file", "--file", outputPath)
 			lintOut, lintErr := executeRoot(t, "lint", "-c", path)
 
 			require.Error(t, runErr)
@@ -374,6 +417,9 @@ func TestRunAndLintRejectSameManifests(t *testing.T) {
 			assert.Equal(t, runErr.Error(), lintErr.Error())
 			assert.Empty(t, runOut)
 			assert.Empty(t, lintOut)
+			assert.NoFileExists(t, outputPath)
 		})
 	}
+
+	assert.Equal(t, int32(0), requests.Load())
 }
