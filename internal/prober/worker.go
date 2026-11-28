@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"math/rand/v2"
@@ -18,10 +19,8 @@ import (
 )
 
 const (
-	// DefaultMaxJitter is the upper bound for random stagger before each target probe.
-	DefaultMaxJitter = 1500 * time.Millisecond
-	// DefaultConcurrency is the default maximum number of simultaneous target probes.
-	DefaultConcurrency = 64
+	defaultMaxJitter   = 1500 * time.Millisecond
+	defaultConcurrency = 64
 )
 
 var (
@@ -35,46 +34,57 @@ var (
 	}
 )
 
-// Runner executes a prepared Plan with configurable transport, concurrency,
-// stagger jitter, and clock. Its zero value uses production defaults.
-type Runner struct {
-	// Transport overrides the base HTTP transport. When nil, Runner builds
-	// pooled transports with SSRF dial protection.
-	Transport http.RoundTripper
-	// MaxConcurrency caps simultaneous probes. Values <= 0 use DefaultConcurrency.
-	MaxConcurrency int
-	// Jitter returns the stagger delay before a probe starts. When nil, Runner
-	// uses a random delay in [0, DefaultMaxJitter).
-	Jitter func() time.Duration
-	// Now returns the current time. When nil, time.Now is used.
-	Now func() time.Time
+// Option configures Execute.
+type Option func(*runner)
 
-	lookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
+// WithoutStagger disables the random pre-probe stagger delay.
+func WithoutStagger() Option {
+	return func(r *runner) {
+		r.jitter = func() time.Duration { return 0 }
+	}
 }
 
-// Execute probes every enabled target with default Runner settings and returns
-// the summary. It calls publish once per result as each probe finishes, always
-// from the calling goroutine, so calls within one Execute never overlap.
-// Skipped targets are not published.
-func Execute(ctx context.Context, plan Plan, publish func(Result)) Summary {
-	return (Runner{}).Execute(ctx, plan, publish)
+type runner struct {
+	maxConcurrency int
+	jitter         func() time.Duration
+	now            func() time.Time
+	lookupIP       func(ctx context.Context, host string) ([]netip.Addr, error)
+	rootCAs        *x509.CertPool
+	roundTrip      func(*http.Request) (*http.Response, error)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 // Execute probes every enabled target in plan and returns the summary. It calls
-// publish sequentially from the calling goroutine as probes finish. Skipped
-// targets are not published.
-func (r Runner) Execute(ctx context.Context, plan Plan, publish func(Result)) Summary {
+// publish once per result as each probe finishes, always from the calling
+// goroutine, so calls within one Execute never overlap. Skipped targets are not
+// published.
+func Execute(ctx context.Context, plan Plan, publish func(Result), opts ...Option) Summary {
+	var r runner
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&r)
+		}
+	}
+	return r.execute(ctx, plan, publish)
+}
+
+func (r runner) execute(ctx context.Context, plan Plan, publish func(Result)) Summary {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	now := r.Now
+	now := r.now
 	if now == nil {
 		now = time.Now
 	}
-	jitter := r.Jitter
+	jitter := r.jitter
 	if jitter == nil {
 		jitter = func() time.Duration {
-			return time.Duration(rand.IntN(int(DefaultMaxJitter)))
+			return time.Duration(rand.IntN(int(defaultMaxJitter)))
 		}
 	}
 
@@ -105,9 +115,9 @@ func (r Runner) Execute(ctx context.Context, plan Plan, publish func(Result)) Su
 	clients, cleanup := r.buildClients(plan.enabled)
 	defer cleanup()
 
-	workers := r.MaxConcurrency
+	workers := r.maxConcurrency
 	if workers <= 0 {
-		workers = DefaultConcurrency
+		workers = defaultConcurrency
 	}
 	if workers > len(plan.enabled) {
 		workers = len(plan.enabled)
@@ -157,7 +167,7 @@ type clientKey struct {
 	serverName    string
 }
 
-func (r Runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Client, func()) {
+func (r runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Client, func()) {
 	clients := make(map[clientKey]*http.Client)
 	var ownedTransports []*http.Transport
 	cleanup := func() {
@@ -166,37 +176,13 @@ func (r Runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Clie
 		}
 	}
 
-	if r.Transport != nil {
-		baseTransport, isHTTPTransport := r.Transport.(*http.Transport)
-		if !isHTTPTransport {
-			shared := &http.Client{
-				CheckRedirect: noRedirect,
-				Transport:     r.Transport,
-			}
-			for _, t := range targets {
-				clients[t.clientKey] = shared
-			}
-			return clients, cleanup
+	if r.roundTrip != nil {
+		shared := &http.Client{
+			CheckRedirect: noRedirect,
+			Transport:     roundTripFunc(r.roundTrip),
 		}
-
 		for _, t := range targets {
-			key := t.clientKey
-			if _, exists := clients[key]; exists {
-				continue
-			}
-			if !key.sslSkipVerify && key.serverName == "" {
-				clients[key] = &http.Client{
-					CheckRedirect: noRedirect,
-					Transport:     baseTransport,
-				}
-				continue
-			}
-			tr := cloneTransportWithTLS(baseTransport, key)
-			ownedTransports = append(ownedTransports, tr)
-			clients[key] = &http.Client{
-				CheckRedirect: noRedirect,
-				Transport:     tr,
-			}
+			clients[t.clientKey] = shared
 		}
 		return clients, cleanup
 	}
@@ -207,7 +193,7 @@ func (r Runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Clie
 		if _, exists := clients[key]; exists {
 			continue
 		}
-		tr := newBaseTransport(dialContext, key)
+		tr := newBaseTransport(dialContext, r.rootCAs, key)
 		ownedTransports = append(ownedTransports, tr)
 		clients[key] = &http.Client{
 			CheckRedirect: noRedirect,
@@ -217,30 +203,19 @@ func (r Runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Clie
 	return clients, cleanup
 }
 
-func cloneTransportWithTLS(base *http.Transport, key clientKey) *http.Transport {
-	tr := base.Clone()
-	if tr.TLSClientConfig != nil {
-		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
-	} else {
-		tr.TLSClientConfig = &tls.Config{}
-	}
-	if key.sslSkipVerify {
-		tr.TLSClientConfig.InsecureSkipVerify = true
-	}
-	if key.serverName != "" {
-		tr.TLSClientConfig.ServerName = key.serverName
-	}
-	return tr
-}
-
-func newBaseTransport(dialContext func(ctx context.Context, network, addr string) (net.Conn, error), key clientKey) *http.Transport {
+func newBaseTransport(
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error),
+	rootCAs *x509.CertPool,
+	key clientKey,
+) *http.Transport {
 	tr := &http.Transport{
 		DialContext:         dialContext,
 		MaxIdleConnsPerHost: 10,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	if key.sslSkipVerify || key.serverName != "" {
+	if rootCAs != nil || key.sslSkipVerify || key.serverName != "" {
 		tr.TLSClientConfig = &tls.Config{
+			RootCAs:            rootCAs,
 			InsecureSkipVerify: key.sslSkipVerify,
 			ServerName:         key.serverName,
 		}
@@ -248,7 +223,7 @@ func newBaseTransport(dialContext func(ctx context.Context, network, addr string
 	return tr
 }
 
-func (r Runner) newSafeDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+func (r runner) newSafeDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := newSafeDialer()
 	lookup := r.lookupIP
 	if lookup == nil {

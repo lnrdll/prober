@@ -13,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lnrdll/prober/internal/prober"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -96,7 +95,7 @@ func TestVersionCmd(t *testing.T) {
 			t.Parallel()
 
 			buf := &bytes.Buffer{}
-			root := newRootCmd(prober.Runner{}, tt.info)
+			root := newRootCmd(tt.info)
 			root.SetArgs([]string{"version"})
 			root.SetOut(buf)
 			root.SetErr(buf)

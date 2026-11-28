@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/lnrdll/prober/internal/prober"
 	"github.com/spf13/cobra"
@@ -21,7 +20,7 @@ import (
 // stdout and the error it returned.
 func executeRoot(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := newRootCmd(prober.Runner{Jitter: func() time.Duration { return 0 }}, currentBuildInfo())
+	root := newRootCmd(currentBuildInfo(), prober.WithoutStagger())
 	out := &bytes.Buffer{}
 	root.SetArgs(args)
 	root.SetOut(out)

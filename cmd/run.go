@@ -16,7 +16,7 @@ type runOptions struct {
 	outputs             *output.Flags
 }
 
-func newRunCmd(runner prober.Runner) *cobra.Command {
+func newRunCmd(proberOpts ...prober.Option) *cobra.Command {
 	opts := &runOptions{}
 	runCmd := &cobra.Command{
 		Use:   "run",
@@ -32,7 +32,7 @@ func newRunCmd(runner prober.Runner) *cobra.Command {
 				return err
 			}
 
-			summary := runner.Execute(cmd.Context(), plan, outputs.Publish)
+			summary := prober.Execute(cmd.Context(), plan, outputs.Publish, proberOpts...)
 			outputErr := outputs.Finish(summary)
 
 			var targetErr error

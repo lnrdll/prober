@@ -107,15 +107,15 @@ When you edit this file, a skill or any document an agent reads: cache only what
 ## Architecture and package boundaries
 
 - `cmd.NewRootCmd` constructs a fresh Cobra command tree with local option structs on each call so CLI invocations share no flag state. Keep command flag state inside command constructors rather than package globals.
-- `internal/prober` owns `Result`, `Summary`, `Plan`, `Prepare`, `Runner`, and `Execute`. `Runner.Execute` accepts `context.Context`, a `Plan`, and a `publish func(prober.Result)` callback called sequentially from the calling goroutine as probes finish, so `internal/prober` has no dependency on `internal/output`.
+- `internal/prober` exports `Result`, `Summary`, `Plan`, `Prepare`, `Execute`, `Option`, and `WithoutStagger`. `Execute` accepts `context.Context`, a `Plan`, a `publish func(prober.Result)` callback called sequentially from the calling goroutine as probes finish, and optional `Option` values, so `internal/prober` has no dependency on `internal/output`.
 - `internal/output` exposes `BindFlags`, `Flags`, and `Outputs`. `BindFlags` registers `-o, --output` and configurable output flags onto a `*pflag.FlagSet` from the `catalog` slice in `internal/output/outputs.go`. `(*Flags).Open` owns selection parsing, setting validation, CLI flag error formatting, default resolution, adapter startup, partial-init cleanup, and grouped failure reporting through `Outputs.Finish`.
 - Both `cmd/run.go` and `cmd/lint.go` run target preparation through `prober.Prepare`.
 
 ## Testing
 
 - Package tests live beside the code in `cmd`, `internal/prober`, and `internal/output` and use `github.com/stretchr/testify`.
-- Existing tests in `cmd` and `internal/output` that call `t.Chdir` mutate process-wide state and must stay serial. `cmd/version_test.go` injects build metadata through `newRootCmd` and runs in parallel without mutating package globals. `internal/output` tests bind and parse flags on a `pflag.FlagSet` and inject fakes through unexported `(*Flags).openWith` rather than mutating globals. Isolate new CLI tests through `cmd.NewRootCmd` or `newRootCmd` with `SetOut` and `t.TempDir`.
-- `internal/prober.Execute` sleeps for a random stagger up to 1500 milliseconds per enabled target by default. Tests pass `prober.Runner{Jitter: func() time.Duration { return 0 }}` and optional `Transport` and `Now` fakes to test through `Runner.Execute` without real-time waits.
+- Existing tests in `cmd` and `internal/output` that call `t.Chdir` mutate process-wide state and must stay serial. `cmd/version_test.go` injects build metadata through `newRootCmd` and runs in parallel without mutating package globals, and `cmd/cmd_test.go` passes `prober.WithoutStagger()` through `newRootCmd` to skip pre-probe stagger delays. `internal/output` tests bind and parse flags on a `pflag.FlagSet` and inject fakes through unexported `(*Flags).openWith` rather than mutating globals. Isolate new CLI tests through `cmd.NewRootCmd` or `newRootCmd` with `SetOut` and `t.TempDir`.
+- `internal/prober.Execute` sleeps for a random stagger up to 1500 milliseconds per enabled target by default. External tests pass `prober.WithoutStagger()` into `prober.Execute` or `newRootCmd` to avoid real-time waits. Inside `package prober`, tests use the unexported `runner` fields `rootCAs`, `lookupIP`, `maxConcurrency`, `jitter`, `now`, and `roundTrip`. Pass `rootCAs` built from `httptest.NewTLSServer` certificates to test verified TLS, `Host` SNI, and connection pooling through `newBaseTransport` and `newSafeDialContext`. Reserve `roundTrip` for synthetic client-deadline, body-read, SSRF-error, header-clone, and concurrency-barrier tests.
 
 ## Commits and tracked build artifact
 

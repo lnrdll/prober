@@ -2,7 +2,7 @@ package prober
 
 import (
 	"context"
-	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -22,15 +22,29 @@ import (
 
 func zeroJitter() time.Duration { return 0 }
 
+func tlsServerRootCAs(server *httptest.Server) *x509.CertPool {
+	pool := x509.NewCertPool()
+	pool.AddCert(server.Certificate())
+	return pool
+}
+
 func TestProbeTarget(t *testing.T) {
 	t.Parallel()
-	defaultRunner := Runner{Jitter: zeroJitter}
 
-	runManifest := func(t *testing.T, runner Runner, content string) Result {
+	executeManifest := func(t *testing.T, content string) Result {
 		t.Helper()
 		plan, err := Prepare(writeManifestFile(t, content))
 		require.NoError(t, err)
-		summary := runner.Execute(context.Background(), plan, nil)
+		summary := Execute(context.Background(), plan, nil, WithoutStagger())
+		require.Len(t, summary.Results, 1)
+		return summary.Results[0]
+	}
+
+	runManifest := func(t *testing.T, r runner, content string) Result {
+		t.Helper()
+		plan, err := Prepare(writeManifestFile(t, content))
+		require.NoError(t, err)
+		summary := r.execute(context.Background(), plan, nil)
 		require.Len(t, summary.Results, 1)
 		return summary.Results[0]
 	}
@@ -43,7 +57,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
+		result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
 		assert.Empty(t, result.Error)
 		assert.True(t, result.Up)
 		assert.Equal(t, http.MethodGet, result.Method)
@@ -57,7 +71,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
+		result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
 		assert.Empty(t, result.Error)
 		assert.True(t, result.Up)
 	})
@@ -115,7 +129,7 @@ func TestProbeTarget(t *testing.T) {
 				}))
 				defer server.Close()
 
-				result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+				result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
@@ -134,19 +148,19 @@ func TestProbeTarget(t *testing.T) {
 	t.Run("clones prepared headers per attempt and omits Host from request Header map", func(t *testing.T) {
 		t.Parallel()
 		var attempts atomic.Int32
-		runner := Runner{
-			Jitter: zeroJitter,
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		r := runner{
+			jitter: zeroJitter,
+			roundTrip: func(req *http.Request) (*http.Response, error) {
 				attempt := attempts.Add(1)
-				assert.Equal(t, "virtual.example.com:8080", r.Host)
-				assert.Nil(t, r.Header["Host"])
-				assert.Equal(t, "prober", r.Header.Get("User-Agent"))
-				assert.Equal(t, "alpha", r.Header.Get("X-Custom"))
-				assert.Empty(t, r.Header.Get("X-Mutated"))
+				assert.Equal(t, "virtual.example.com:8080", req.Host)
+				assert.Nil(t, req.Header["Host"])
+				assert.Equal(t, "prober", req.Header.Get("User-Agent"))
+				assert.Equal(t, "alpha", req.Header.Get("X-Custom"))
+				assert.Empty(t, req.Header.Get("X-Mutated"))
 
 				// Mutate the outgoing request headers to prove each attempt gets a fresh clone.
-				r.Header.Set("X-Custom", "mutated")
-				r.Header.Set("X-Mutated", "yes")
+				req.Header.Set("X-Custom", "mutated")
+				req.Header.Set("X-Mutated", "yes")
 
 				status := http.StatusOK
 				if attempt == 1 {
@@ -157,7 +171,7 @@ func TestProbeTarget(t *testing.T) {
 					Header:     make(http.Header),
 					Body:       io.NopCloser(strings.NewReader("")),
 				}, nil
-			}),
+			},
 		}
 
 		plan, err := Prepare(writeManifestFile(t, `targets:
@@ -173,7 +187,7 @@ func TestProbeTarget(t *testing.T) {
 		require.NoError(t, err)
 
 		for range 2 {
-			summary := runner.Execute(context.Background(), plan, nil)
+			summary := r.execute(context.Background(), plan, nil)
 			require.Len(t, summary.Results, 1)
 			assert.True(t, summary.Results[0].Up)
 		}
@@ -188,7 +202,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+		result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
@@ -205,7 +219,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+		result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     tags:
@@ -219,26 +233,46 @@ func TestProbeTarget(t *testing.T) {
 
 	t.Run("preserves raw URL string for uppercase schemes", func(t *testing.T) {
 		t.Parallel()
-		for _, rawURL := range []string{"HTTP://example.com/health", "HTTPS://example.com/health"} {
-			t.Run(rawURL, func(t *testing.T) {
-				t.Parallel()
-				runner := Runner{
-					Jitter: zeroJitter,
-					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Header:     make(http.Header),
-							Body:       io.NopCloser(strings.NewReader("")),
-						}, nil
-					}),
-				}
 
-				result := runManifest(t, runner, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n", rawURL))
-				assert.Empty(t, result.Error)
-				assert.True(t, result.Up)
-				assert.Equal(t, rawURL, result.URL)
-			})
-		}
+		t.Run("HTTP", func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				assert.Equal(t, "/health", r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			rawURL := "HTTP://" + strings.TrimPrefix(server.URL, "http://") + "/health"
+			result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n", rawURL))
+			assert.Empty(t, result.Error)
+			assert.True(t, result.Up)
+			assert.Equal(t, rawURL, result.URL)
+			assert.Equal(t, int32(1), requests.Load())
+		})
+
+		t.Run("HTTPS", func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				assert.Equal(t, "/health", r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer tlsServer.Close()
+
+			rawURL := "HTTPS://" + strings.TrimPrefix(tlsServer.URL, "https://") + "/health"
+			r := runner{
+				jitter:  zeroJitter,
+				rootCAs: tlsServerRootCAs(tlsServer),
+			}
+			result := runManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n", rawURL))
+			assert.Empty(t, result.Error)
+			assert.True(t, result.Up)
+			assert.Equal(t, rawURL, result.URL)
+			assert.Equal(t, int32(1), requests.Load())
+		})
 	})
 
 	t.Run("applies default and explicit timeout deadlines to request context", func(t *testing.T) {
@@ -278,21 +312,21 @@ func TestProbeTarget(t *testing.T) {
 					hasDL      bool
 					capturedAt time.Time
 				)
-				runner := Runner{
-					Jitter: zeroJitter,
-					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-						deadline, hasDL = r.Context().Deadline()
+				r := runner{
+					jitter: zeroJitter,
+					roundTrip: func(req *http.Request) (*http.Response, error) {
+						deadline, hasDL = req.Context().Deadline()
 						capturedAt = time.Now()
 						return &http.Response{
 							StatusCode: http.StatusOK,
 							Header:     make(http.Header),
 							Body:       io.NopCloser(strings.NewReader("")),
 						}, nil
-					}),
+					},
 				}
 
 				before := time.Now()
-				result := runManifest(t, runner, tt.manifest)
+				result := runManifest(t, r, tt.manifest)
 				assert.Empty(t, result.Error)
 				assert.True(t, result.Up)
 				require.True(t, hasDL)
@@ -319,15 +353,15 @@ func TestProbeTarget(t *testing.T) {
 			t.Run(fmt.Sprintf("blocks %s", host), func(t *testing.T) {
 				t.Parallel()
 				var requests atomic.Int32
-				runner := Runner{
-					Jitter: zeroJitter,
-					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				r := runner{
+					jitter: zeroJitter,
+					roundTrip: func(req *http.Request) (*http.Response, error) {
 						requests.Add(1)
-						return nil, fmt.Errorf("unexpected request to %s", r.URL)
-					}),
+						return nil, fmt.Errorf("unexpected request to %s", req.URL)
+					},
 				}
 
-				result := runManifest(t, runner, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n    retries: 2\n", host))
+				result := runManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n    retries: 2\n", host))
 				assert.Equal(t, errSSRFBlocked.Error(), result.Error)
 				assert.False(t, result.Up)
 				assert.Equal(t, int32(0), requests.Load())
@@ -341,15 +375,15 @@ func TestProbeTarget(t *testing.T) {
 		t.Run("wrapped errSSRFBlocked stops after first attempt", func(t *testing.T) {
 			t.Parallel()
 			var attempts atomic.Int32
-			runner := Runner{
-				Jitter: zeroJitter,
-				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			r := runner{
+				jitter: zeroJitter,
+				roundTrip: func(req *http.Request) (*http.Response, error) {
 					attempts.Add(1)
 					return nil, fmt.Errorf("dial blocked: %w", errSSRFBlocked)
-				}),
+				},
 			}
 
-			result := runManifest(t, runner, `targets:
+			result := runManifest(t, r, `targets:
   - name: test
     url: http://example.com
     retries: 2
@@ -362,15 +396,15 @@ func TestProbeTarget(t *testing.T) {
 		t.Run("unrelated error containing SSRF Alert still retries all attempts", func(t *testing.T) {
 			t.Parallel()
 			var attempts atomic.Int32
-			runner := Runner{
-				Jitter: zeroJitter,
-				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			r := runner{
+				jitter: zeroJitter,
+				roundTrip: func(req *http.Request) (*http.Response, error) {
 					attempts.Add(1)
 					return nil, errors.New("upstream proxy: SSRF Alert banner")
-				}),
+				},
 			}
 
-			result := runManifest(t, runner, `targets:
+			result := runManifest(t, r, `targets:
   - name: test
     url: http://example.com
     retries: 2
@@ -396,8 +430,8 @@ func TestProbeTarget(t *testing.T) {
 				t.Parallel()
 				var lookups atomic.Int32
 				addr := netip.MustParseAddr(ip)
-				runner := Runner{
-					Jitter: zeroJitter,
+				r := runner{
+					jitter: zeroJitter,
 					lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 						lookups.Add(1)
 						assert.Equal(t, "metadata-alias.test", host)
@@ -405,7 +439,7 @@ func TestProbeTarget(t *testing.T) {
 					},
 				}
 
-				result := runManifest(t, runner, `targets:
+				result := runManifest(t, r, `targets:
   - name: test
     url: http://metadata-alias.test:80/latest/meta-data/
     retries: 2
@@ -449,8 +483,8 @@ func TestProbeTarget(t *testing.T) {
 				require.NoError(t, err)
 
 				var lookups atomic.Int32
-				runner := Runner{
-					Jitter: zeroJitter,
+				r := runner{
+					jitter: zeroJitter,
 					lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 						lookups.Add(1)
 						assert.Equal(t, "rebind.test", host)
@@ -458,7 +492,7 @@ func TestProbeTarget(t *testing.T) {
 					},
 				}
 
-				result := runManifest(t, runner, fmt.Sprintf(`targets:
+				result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: http://rebind.test:%s/
     retries: 2
@@ -483,8 +517,8 @@ func TestProbeTarget(t *testing.T) {
 			require.NoError(t, err)
 
 			var lookups atomic.Int32
-			runner := Runner{
-				Jitter: zeroJitter,
+			r := runner{
+				jitter: zeroJitter,
 				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 					lookups.Add(1)
 					assert.Equal(t, "allowed.test", host)
@@ -492,7 +526,7 @@ func TestProbeTarget(t *testing.T) {
 				},
 			}
 
-			result := runManifest(t, runner, fmt.Sprintf(`targets:
+			result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: http://allowed.test:%s/
 `, port))
@@ -520,8 +554,8 @@ func TestProbeTarget(t *testing.T) {
 			require.NoError(t, err)
 
 			var lookups atomic.Int32
-			runner := Runner{
-				Jitter: zeroJitter,
+			r := runner{
+				jitter: zeroJitter,
 				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 					lookups.Add(1)
 					assert.Equal(t, "allowed-v6.test", host)
@@ -529,7 +563,7 @@ func TestProbeTarget(t *testing.T) {
 				},
 			}
 
-			result := runManifest(t, runner, fmt.Sprintf(`targets:
+			result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: http://allowed-v6.test:%s/
 `, port))
@@ -551,8 +585,8 @@ func TestProbeTarget(t *testing.T) {
 			_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
 			require.NoError(t, err)
 
-			runner := Runner{
-				Jitter: zeroJitter,
+			r := runner{
+				jitter: zeroJitter,
 				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
 					assert.Equal(t, "fallback.test", host)
 					return []netip.Addr{
@@ -562,7 +596,7 @@ func TestProbeTarget(t *testing.T) {
 				},
 			}
 
-			result := runManifest(t, runner, fmt.Sprintf(`targets:
+			result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: http://fallback.test:%s/
 `, port))
@@ -584,7 +618,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
+		result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
 
 		assert.Empty(t, result.Error)
 		assert.False(t, result.Up) // 418 fails the default assertion
@@ -603,7 +637,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+		result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     assertions:
@@ -617,12 +651,12 @@ func TestProbeTarget(t *testing.T) {
 
 	t.Run("handles timeout/cancel path", func(t *testing.T) {
 		t.Parallel()
-		runner := Runner{
-			Jitter: zeroJitter,
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				<-r.Context().Done()
-				return nil, r.Context().Err()
-			}),
+		r := runner{
+			jitter: zeroJitter,
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			},
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -630,7 +664,7 @@ func TestProbeTarget(t *testing.T) {
 
 		plan, err := Prepare(writeManifestFile(t, "targets:\n  - name: slow\n    url: http://example.com\n    timeout: 10\n"))
 		require.NoError(t, err)
-		summary := runner.Execute(ctx, plan, nil)
+		summary := r.execute(ctx, plan, nil)
 		require.Len(t, summary.Results, 1)
 		result := summary.Results[0]
 
@@ -641,18 +675,18 @@ func TestProbeTarget(t *testing.T) {
 
 	t.Run("handles body read errors", func(t *testing.T) {
 		t.Parallel()
-		runner := Runner{
-			Jitter: zeroJitter,
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		r := runner{
+			jitter: zeroJitter,
+			roundTrip: func(req *http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
 					Body:       failingReadCloser{err: errors.New("connection reset by peer")},
 				}, nil
-			}),
+			},
 		}
 
-		result := runManifest(t, runner, "targets:\n  - name: test\n    url: http://example.com\n")
+		result := runManifest(t, r, "targets:\n  - name: test\n    url: http://example.com\n")
 		assert.False(t, result.Up)
 		assert.Contains(t, result.Error, "connection reset by peer")
 	})
@@ -668,7 +702,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+		result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     method: POST
@@ -685,17 +719,62 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer tlsServer.Close()
 
-		runner := Runner{
-			Jitter:    zeroJitter,
-			Transport: tlsServer.Client().Transport,
+		r := runner{
+			jitter:  zeroJitter,
+			rootCAs: tlsServerRootCAs(tlsServer),
 		}
-		result := runManifest(t, runner, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", tlsServer.URL))
+		result := runManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", tlsServer.URL))
 
 		assert.Empty(t, result.Error)
 		assert.True(t, result.Up)
 		assert.GreaterOrEqual(t, result.SSLDaysLeft, 0)
 		assert.NotEmpty(t, result.SSLIssuer)
 		assert.NotEmpty(t, result.SSLSubject)
+	})
+
+	t.Run("routes verified TLS probes through newBaseTransport and newSafeDialContext", func(t *testing.T) {
+		t.Parallel()
+		var requests atomic.Int32
+		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer tlsServer.Close()
+
+		_, port, err := net.SplitHostPort(strings.TrimPrefix(tlsServer.URL, "https://"))
+		require.NoError(t, err)
+
+		var allowedLookups atomic.Int32
+		allowedRunner := runner{
+			jitter:  zeroJitter,
+			rootCAs: tlsServerRootCAs(tlsServer),
+			lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+				allowedLookups.Add(1)
+				assert.Equal(t, "example.com", host)
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			},
+		}
+		allowedRes := runManifest(t, allowedRunner, fmt.Sprintf("targets:\n  - name: verified-tls\n    url: https://example.com:%s/\n", port))
+		assert.Empty(t, allowedRes.Error)
+		assert.True(t, allowedRes.Up)
+		assert.Equal(t, int32(1), allowedLookups.Load())
+		assert.Equal(t, int32(1), requests.Load())
+
+		var blockedLookups atomic.Int32
+		blockedRunner := runner{
+			jitter:  zeroJitter,
+			rootCAs: tlsServerRootCAs(tlsServer),
+			lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+				blockedLookups.Add(1)
+				assert.Equal(t, "example.com", host)
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			},
+		}
+		blockedRes := runManifest(t, blockedRunner, fmt.Sprintf("targets:\n  - name: blocked-tls\n    url: https://example.com:%s/\n    retries: 2\n", port))
+		assert.False(t, blockedRes.Up)
+		assert.Equal(t, errSSRFBlocked.Error(), blockedRes.Error)
+		assert.Equal(t, int32(1), blockedLookups.Load())
+		assert.Equal(t, int32(1), requests.Load())
 	})
 
 	t.Run("handles SSLSkipVerify for insecure client", func(t *testing.T) {
@@ -705,7 +784,7 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer tlsServer.Close()
 
-		result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+		result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     ssl_skip_verify: true
@@ -730,11 +809,11 @@ func TestProbeTarget(t *testing.T) {
 		}))
 		defer tlsServer.Close()
 
-		runner := Runner{
-			Jitter:    zeroJitter,
-			Transport: tlsServer.Client().Transport,
+		r := runner{
+			jitter:  zeroJitter,
+			rootCAs: tlsServerRootCAs(tlsServer),
 		}
-		result := runManifest(t, runner, fmt.Sprintf(`targets:
+		result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
@@ -795,13 +874,11 @@ func TestProbeTarget(t *testing.T) {
 				}))
 				defer tlsServer.Close()
 
-				baseTransport, ok := tlsServer.Client().Transport.(*http.Transport)
-				require.True(t, ok)
-				runner := Runner{
-					Jitter:    zeroJitter,
-					Transport: baseTransport,
+				r := runner{
+					jitter:  zeroJitter,
+					rootCAs: tlsServerRootCAs(tlsServer),
 				}
-				result := runManifest(t, runner, fmt.Sprintf(`targets:
+				result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
@@ -812,7 +889,6 @@ func TestProbeTarget(t *testing.T) {
 				assert.True(t, result.Up)
 				assert.Equal(t, tc.hostVal, gotHost)
 				assert.Equal(t, tc.wantSNI, gotSNI)
-				assert.Empty(t, baseTransport.TLSClientConfig.ServerName)
 			})
 		}
 
@@ -823,11 +899,11 @@ func TestProbeTarget(t *testing.T) {
 			}))
 			defer tlsServer.Close()
 
-			runner := Runner{
-				Jitter:    zeroJitter,
-				Transport: tlsServer.Client().Transport,
+			r := runner{
+				jitter:  zeroJitter,
+				rootCAs: tlsServerRootCAs(tlsServer),
 			}
-			result := runManifest(t, runner, fmt.Sprintf(`targets:
+			result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
@@ -847,7 +923,7 @@ func TestProbeTarget(t *testing.T) {
 			}))
 			defer server.Close()
 
-			result := runManifest(t, defaultRunner, fmt.Sprintf(`targets:
+			result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
@@ -896,11 +972,11 @@ func TestProbeTarget(t *testing.T) {
 			tlsServer.StartTLS()
 			defer tlsServer.Close()
 
-			runner := Runner{
-				Jitter:    zeroJitter,
-				Transport: tlsServer.Client().Transport,
+			r := runner{
+				jitter:  zeroJitter,
+				rootCAs: tlsServerRootCAs(tlsServer),
 			}
-			result := runManifest(t, runner, fmt.Sprintf(`targets:
+			result := runManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     retries: 1
@@ -949,10 +1025,10 @@ func TestProbeTarget(t *testing.T) {
 			tlsServer.StartTLS()
 			defer tlsServer.Close()
 
-			runner := Runner{
-				Jitter:         zeroJitter,
-				MaxConcurrency: 1,
-				Transport:      tlsServer.Client().Transport,
+			r := runner{
+				jitter:         zeroJitter,
+				maxConcurrency: 1,
+				rootCAs:        tlsServerRootCAs(tlsServer),
 			}
 			plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: first
@@ -966,7 +1042,7 @@ func TestProbeTarget(t *testing.T) {
 `, tlsServer.URL, tlsServer.URL)))
 			require.NoError(t, err)
 
-			summary := runner.Execute(context.Background(), plan, nil)
+			summary := r.execute(context.Background(), plan, nil)
 			assert.Equal(t, 2, summary.Passed)
 			assert.Equal(t, 0, summary.Failed)
 			assert.Equal(t, int32(2), requests.Load())
@@ -1006,10 +1082,10 @@ func TestProbeTarget(t *testing.T) {
 			tlsServer.StartTLS()
 			defer tlsServer.Close()
 
-			runner := Runner{
-				Jitter:         zeroJitter,
-				MaxConcurrency: 1,
-				Transport:      tlsServer.Client().Transport,
+			r := runner{
+				jitter:         zeroJitter,
+				maxConcurrency: 1,
+				rootCAs:        tlsServerRootCAs(tlsServer),
 			}
 			plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: default-host
@@ -1025,7 +1101,7 @@ func TestProbeTarget(t *testing.T) {
 `, tlsServer.URL, tlsServer.URL, tlsServer.URL)))
 			require.NoError(t, err)
 
-			summary := runner.Execute(context.Background(), plan, nil)
+			summary := r.execute(context.Background(), plan, nil)
 			assert.Equal(t, 3, summary.Passed)
 			assert.Equal(t, 0, summary.Failed)
 			assert.Equal(t, int32(3), requests.Load())
@@ -1042,28 +1118,22 @@ func TestProbeTarget(t *testing.T) {
 	t.Run("retries until success", func(t *testing.T) {
 		t.Parallel()
 		var attempts atomic.Int32
-		runner := Runner{
-			Jitter: zeroJitter,
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				status := http.StatusOK
-				if attempts.Add(1) == 1 {
-					status = http.StatusInternalServerError
-				}
-				return &http.Response{
-					StatusCode: status,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader("")),
-				}, nil
-			}),
-		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
 
-		result := runManifest(t, runner, `targets:
+		result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
-    url: http://example.com
+    url: %s
     retries: 1
     assertions:
       - status == 200
-`)
+`, server.URL))
 		assert.True(t, result.Up)
 		assert.Equal(t, int32(2), attempts.Load())
 	})
@@ -1071,25 +1141,19 @@ func TestProbeTarget(t *testing.T) {
 	t.Run("returns failure after exhausting retries", func(t *testing.T) {
 		t.Parallel()
 		var attempts atomic.Int32
-		runner := Runner{
-			Jitter: zeroJitter,
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				attempts.Add(1)
-				return &http.Response{
-					StatusCode: http.StatusInternalServerError,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader("")),
-				}, nil
-			}),
-		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
 
-		result := runManifest(t, runner, `targets:
+		result := executeManifest(t, fmt.Sprintf(`targets:
   - name: test
-    url: http://example.com
+    url: %s
     retries: 2
     assertions:
       - status == 200
-`)
+`, server.URL))
 		assert.False(t, result.Up)
 		assert.Equal(t, "status == 200", result.FailedAssertion)
 		assert.Equal(t, int32(3), attempts.Load())
@@ -1099,16 +1163,16 @@ func TestProbeTarget(t *testing.T) {
 func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 	t.Parallel()
 
-	t.Run("bounds concurrent probes to MaxConcurrency", func(t *testing.T) {
+	t.Run("bounds concurrent probes to maxConcurrency", func(t *testing.T) {
 		t.Parallel()
 		var inFlight, maxInFlight atomic.Int32
 		entered := make(chan struct{}, 6)
 		release := make(chan struct{})
 
-		runner := Runner{
-			Jitter:         zeroJitter,
-			MaxConcurrency: 2,
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		r := runner{
+			jitter:         zeroJitter,
+			maxConcurrency: 2,
+			roundTrip: func(req *http.Request) (*http.Response, error) {
 				cur := inFlight.Add(1)
 				for {
 					prev := maxInFlight.Load()
@@ -1124,7 +1188,7 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 					Header:     make(http.Header),
 					Body:       io.NopCloser(strings.NewReader("")),
 				}, nil
-			}),
+			},
 		}
 
 		var b strings.Builder
@@ -1137,7 +1201,7 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 
 		done := make(chan Summary, 1)
 		go func() {
-			done <- runner.Execute(context.Background(), plan, nil)
+			done <- r.execute(context.Background(), plan, nil)
 		}()
 
 		<-entered
@@ -1153,27 +1217,29 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 	t.Run("cancels during jitter without sending requests", func(t *testing.T) {
 		t.Parallel()
 		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		runner := Runner{
-			Jitter: func() time.Duration { return 10 * time.Second },
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				requests.Add(1)
-				return nil, errors.New("should not run")
-			}),
+		r := runner{
+			jitter: func() time.Duration { return 10 * time.Second },
 		}
 
-		plan, err := Prepare(writeManifestFile(t, `targets:
+		plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: a
-    url: http://example.com
+    url: %s
   - name: b
-    url: http://example.com
+    url: %s
     disabled: true
-`))
+`, server.URL, server.URL)))
 		require.NoError(t, err)
 
-		summary := runner.Execute(ctx, plan, nil)
+		summary := r.execute(ctx, plan, nil)
 		assert.Equal(t, int32(0), requests.Load())
 		assert.Equal(t, 2, summary.Total)
 		assert.Equal(t, 0, summary.Passed)
@@ -1186,27 +1252,24 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 
 	t.Run("uses injected clock for timestamps and durations", func(t *testing.T) {
 		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
 		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		var ticks atomic.Int64
-		runner := Runner{
-			Jitter: zeroJitter,
-			Now: func() time.Time {
+		r := runner{
+			jitter: zeroJitter,
+			now: func() time.Time {
 				return base.Add(time.Duration(ticks.Add(1)) * 10 * time.Millisecond)
 			},
-			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader("")),
-					TLS:        &tls.ConnectionState{},
-				}, nil
-			}),
 		}
 
-		plan, err := Prepare(writeManifestFile(t, "targets:\n  - name: a\n    url: http://example.com\n"))
+		plan, err := Prepare(writeManifestFile(t, fmt.Sprintf("targets:\n  - name: a\n    url: %s\n", server.URL)))
 		require.NoError(t, err)
 
-		summary := runner.Execute(context.Background(), plan, nil)
+		summary := r.execute(context.Background(), plan, nil)
 		require.Len(t, summary.Results, 1)
 		assert.Equal(t, 2026, summary.Results[0].Timestamp.Year())
 		assert.Greater(t, summary.Results[0].LatencyMS, int64(0))
@@ -1217,9 +1280,9 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 		t.Parallel()
 		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		var ticks atomic.Int64
-		runner := Runner{
-			Jitter: zeroJitter,
-			Now: func() time.Time {
+		r := runner{
+			jitter: zeroJitter,
+			now: func() time.Time {
 				return base.Add(time.Duration(ticks.Add(1)) * 10 * time.Millisecond)
 			},
 		}
@@ -1238,7 +1301,7 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 		require.NoError(t, err)
 
 		var published int
-		summary := runner.Execute(context.Background(), plan, func(Result) {
+		summary := r.execute(context.Background(), plan, func(Result) {
 			published++
 		})
 		assert.Equal(t, 0, published)
@@ -1261,36 +1324,30 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
 
 func TestExecuteSummary(t *testing.T) {
 	t.Parallel()
-	runner := Runner{
-		Jitter: zeroJitter,
-		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     make(http.Header),
-				Body:       io.NopCloser(strings.NewReader("")),
-			}, nil
-		}),
-	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
 
-	plan, err := Prepare(writeManifestFile(t, `targets:
+	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: pass
-    url: http://example.com
+    url: %s
     assertions:
       - status == 200
   - name: fail
-    url: http://example.com
+    url: %s
     assertions:
       - status == 500
   - name: skip
-    url: http://example.com
+    url: %s
     disabled: true
-`))
+`, server.URL, server.URL, server.URL)))
 	require.NoError(t, err)
 
 	var published []string
-	summary := runner.Execute(context.Background(), plan, func(res Result) {
+	summary := Execute(context.Background(), plan, func(res Result) {
 		published = append(published, res.Name)
-	})
+	}, nil, WithoutStagger())
 
 	assert.Equal(t, 3, summary.Total)
 	assert.Equal(t, 1, summary.Passed)
@@ -1301,6 +1358,29 @@ func TestExecuteSummary(t *testing.T) {
 	assert.Equal(t, http.MethodGet, summary.SkippedResults[0].Method)
 	assert.ElementsMatch(t, []string{"pass", "fail"}, published)
 	assert.GreaterOrEqual(t, summary.Duration, time.Duration(0))
+}
+
+func TestExecuteWithoutStagger(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf("targets:\n  - name: a\n    url: %s\n", server.URL)))
+	require.NoError(t, err)
+
+	var staggerCalled atomic.Bool
+	withSlowStagger := Option(func(r *runner) {
+		r.jitter = func() time.Duration {
+			staggerCalled.Store(true)
+			return 0
+		}
+	})
+
+	summary := Execute(context.Background(), plan, nil, withSlowStagger, WithoutStagger())
+	assert.False(t, staggerCalled.Load(), "WithoutStagger should override the pre-probe stagger function")
+	assert.Equal(t, 1, summary.Passed)
 }
 
 func TestExecuteRespectsCanceledContext(t *testing.T) {
@@ -1316,12 +1396,6 @@ func TestExecuteRespectsCanceledContext(t *testing.T) {
 	assert.Equal(t, 1, summary.Failed)
 	require.Len(t, summary.Results, 1)
 	assert.Contains(t, summary.Results[0].Error, "context canceled")
-}
-
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
 }
 
 type failingReadCloser struct {

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,8 +44,7 @@ func preparePathAndExecute(t *testing.T, path string) Summary {
 	t.Helper()
 	plan, err := Prepare(path)
 	require.NoError(t, err)
-	runner := Runner{Jitter: func() time.Duration { return 0 }}
-	return runner.Execute(context.Background(), plan, nil)
+	return Execute(context.Background(), plan, nil, WithoutStagger())
 }
 
 // resultsByName indexes a summary's results by target name.
