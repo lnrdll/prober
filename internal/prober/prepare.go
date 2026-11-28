@@ -8,14 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"cel.dev/cel-go/cel"
 	"github.com/goccy/go-yaml"
 )
 
-const (
-	defaultAssertion     = "status >= 200 && status < 400"
-	defaultTargetTimeout = 60 * time.Second
-)
+const defaultTargetTimeout = 60 * time.Second
 
 type manifest struct {
 	Targets []manifestTarget `yaml:"targets"`
@@ -55,7 +51,7 @@ type preparedTarget struct {
 	headers       map[string]string
 	body          string
 	tags          map[string]string
-	assertions    []assertion
+	assertions    assertionSet
 }
 
 // Prepare loads the manifest at path, checks its structure, applies target
@@ -77,39 +73,15 @@ func Prepare(path string) (Plan, error) {
 		return Plan{}, fmt.Errorf("validate config: %w", err)
 	}
 
-	env, err := newCELEnv()
-	if err != nil {
-		return Plan{}, fmt.Errorf("failed to build restricted CEL env: %w", err)
-	}
-
 	for i, target := range cfg.Targets {
 		if target.Disabled {
 			continue
 		}
 
-		exprs := target.Assertions
-		if len(exprs) == 0 {
-			exprs = []string{defaultAssertion}
+		assertions, err := compileAssertions(target.Name, target.Assertions)
+		if err != nil {
+			return Plan{}, err
 		}
-
-		assertions := make([]assertion, 0, len(exprs))
-		for _, expr := range exprs {
-			ast, iss := env.Compile(expr)
-			if iss.Err() != nil {
-				return Plan{}, fmt.Errorf("compile assertions: target %q failed compiling assertion %q: %v", target.Name, expr, iss.Err())
-			}
-			// A dynamic output passes here; worker checks its value at run time.
-			if out := ast.OutputType(); !out.IsExactType(cel.BoolType) && !out.IsExactType(cel.DynType) {
-				return Plan{}, fmt.Errorf("compile assertions: target %q assertion %q must return a boolean", target.Name, expr)
-			}
-
-			prog, err := env.Program(ast)
-			if err != nil {
-				return Plan{}, fmt.Errorf("compile assertions: target %q failed compiling assertion %q: %w", target.Name, expr, err)
-			}
-			assertions = append(assertions, assertion{text: expr, program: prog})
-		}
-
 		targets[i].assertions = assertions
 	}
 

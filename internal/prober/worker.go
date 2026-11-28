@@ -511,15 +511,7 @@ func probeTargetOnce(ctx context.Context, t preparedTarget, client *http.Client,
 		res.SSLDNSNames = strings.Join(cert.DNSNames, ",")
 	}
 
-	res.Up = true
-	for _, a := range t.assertions {
-		passed, err := a.evaluate(res)
-		if err != nil || !passed {
-			res.Up = false
-			res.FailedAssertion = a.text
-			break
-		}
-	}
+	res.Up, res.FailedAssertion = t.assertions.evaluate(res)
 
 	return res, nil
 }

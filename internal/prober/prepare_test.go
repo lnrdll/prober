@@ -97,6 +97,7 @@ func TestPrepare(t *testing.T) {
 		for _, name := range []string{"server-error", "teapot"} {
 			assert.False(t, results[name].Up, name)
 			assert.Equal(t, "status >= 200 && status < 400", results[name].FailedAssertion, name)
+			assert.Empty(t, results[name].Error, name)
 		}
 		assert.True(t, results["no-content"].Up)
 		assert.Empty(t, results["no-content"].FailedAssertion)
@@ -125,6 +126,7 @@ func TestPrepare(t *testing.T) {
 		assert.Empty(t, results["passing"].FailedAssertion)
 		assert.False(t, results["failing"].Up)
 		assert.Equal(t, "status == 500", results["failing"].FailedAssertion)
+		assert.Empty(t, results["failing"].Error)
 	})
 
 	t.Run("exposes every response variable to assertions", func(t *testing.T) {
@@ -444,7 +446,67 @@ func TestPrepare(t *testing.T) {
 		require.Len(t, summary.Results, 1)
 		assert.False(t, summary.Results[0].Up)
 		assert.Equal(t, "dyn(status + 1)", summary.Results[0].FailedAssertion)
+		assert.Empty(t, summary.Results[0].Error)
 		assert.Equal(t, 1, summary.Failed)
+	})
+
+	t.Run("treats runtime CEL evaluation errors as assertion failures", func(t *testing.T) {
+		t.Parallel()
+		server := newStatusServer(t, http.StatusOK)
+
+		tests := []struct {
+			name           string
+			assertions     []string
+			wantFailedExpr string
+		}{
+			{
+				name: "missing response header key",
+				assertions: []string{
+					"status == 200",
+					"headers['X-Missing'] == 'ok'",
+					"status == 500",
+				},
+				wantFailedExpr: "headers['X-Missing'] == 'ok'",
+			},
+			{
+				name: "division by zero",
+				assertions: []string{
+					"status == 200",
+					"status / 0 == 1",
+					"status == 500",
+				},
+				wantFailedExpr: "status / 0 == 1",
+			},
+			{
+				name: "dynamic non-boolean stops before later assertions",
+				assertions: []string{
+					"status == 200",
+					"dyn(status + 1)",
+					"status == 500",
+				},
+				wantFailedExpr: "dyn(status + 1)",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				var b strings.Builder
+				fmt.Fprintf(&b, "targets:\n  - name: runtime-error\n    url: %s\n    assertions:\n", server.URL)
+				for _, expr := range tt.assertions {
+					fmt.Fprintf(&b, "      - %q\n", expr)
+				}
+
+				summary := prepareAndExecute(t, b.String())
+
+				require.Len(t, summary.Results, 1)
+				res := summary.Results[0]
+				assert.False(t, res.Up)
+				assert.Equal(t, tt.wantFailedExpr, res.FailedAssertion)
+				assert.Empty(t, res.Error)
+				assert.Equal(t, 1, summary.Failed)
+			})
+		}
 	})
 
 	t.Run("does not reject non-boolean assertions on disabled targets", func(t *testing.T) {
