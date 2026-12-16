@@ -3,15 +3,17 @@ package prober
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
-	"math/rand/v2"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -84,7 +86,11 @@ func (r runner) execute(ctx context.Context, plan Plan, publish func(Result)) Su
 	jitter := r.jitter
 	if jitter == nil {
 		jitter = func() time.Duration {
-			return time.Duration(rand.IntN(int(defaultMaxJitter)))
+			n, err := rand.Int(rand.Reader, big.NewInt(int64(defaultMaxJitter)))
+			if err != nil {
+				return 0
+			}
+			return time.Duration(n.Int64())
 		}
 	}
 
@@ -129,24 +135,24 @@ func (r runner) execute(ctx context.Context, plan Plan, publish func(Result)) Su
 	}
 	close(jobs)
 
-	resultsChan := make(chan Result, len(plan.enabled))
+	results := make(chan Result, len(plan.enabled))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for t := range jobs {
-				resultsChan <- runTarget(ctx, t, clients[t.clientKey], now, jitter)
+				results <- runTarget(ctx, t, clients[t.clientKey], now, jitter)
 			}
 		}()
 	}
 
 	go func() {
 		wg.Wait()
-		close(resultsChan)
+		close(results)
 	}()
 
-	for res := range resultsChan {
+	for res := range results {
 		summary.Results = append(summary.Results, res)
 		if res.Up {
 			summary.Passed++
@@ -203,11 +209,9 @@ func (r runner) buildClients(targets []preparedTarget) (map[clientKey]*http.Clie
 	return clients, cleanup
 }
 
-func newBaseTransport(
-	dialContext func(ctx context.Context, network, addr string) (net.Conn, error),
-	rootCAs *x509.CertPool,
-	key clientKey,
-) *http.Transport {
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func newBaseTransport(dialContext dialFunc, rootCAs *x509.CertPool, key clientKey) *http.Transport {
 	tr := &http.Transport{
 		DialContext:         dialContext,
 		MaxIdleConnsPerHost: 10,
@@ -216,14 +220,14 @@ func newBaseTransport(
 	if rootCAs != nil || key.sslSkipVerify || key.serverName != "" {
 		tr.TLSClientConfig = &tls.Config{
 			RootCAs:            rootCAs,
-			InsecureSkipVerify: key.sslSkipVerify,
+			InsecureSkipVerify: key.sslSkipVerify, // #nosec G402 -- explicit per-target TLS opt-out
 			ServerName:         key.serverName,
 		}
 	}
 	return tr
 }
 
-func (r runner) newSafeDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+func (r runner) newSafeDialContext() dialFunc {
 	dialer := newSafeDialer()
 	lookup := r.lookupIP
 	if lookup == nil {
@@ -238,7 +242,7 @@ func (r runner) newSafeDialContext() func(ctx context.Context, network, addr str
 			return nil, err
 		}
 
-		if ip, err := netip.ParseAddr(host); err == nil {
+		if ip, err := netip.ParseAddr(host); err == nil { // if NO error
 			if isBlockedMetadataIP(ip) {
 				return nil, errSSRFBlocked
 			}
@@ -263,13 +267,7 @@ func (r runner) newSafeDialContext() func(ctx context.Context, network, addr str
 	}
 }
 
-func dialCandidates(
-	ctx context.Context,
-	dialer *net.Dialer,
-	network string,
-	port string,
-	addrs []netip.Addr,
-) (net.Conn, error) {
+func dialCandidates(ctx context.Context, dialer *net.Dialer, network, port string, addrs []netip.Addr) (net.Conn, error) {
 	if len(addrs) == 1 {
 		return dialer.DialContext(ctx, network, net.JoinHostPort(addrs[0].String(), port))
 	}
@@ -308,7 +306,7 @@ func dialCandidates(
 		if cancel != nil {
 			cancel()
 		}
-		if err == nil {
+		if err == nil { // if NO error
 			return conn, nil
 		}
 		if firstErr == nil {
@@ -331,13 +329,7 @@ func noRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func runTarget(
-	ctx context.Context,
-	t preparedTarget,
-	client *http.Client,
-	now func() time.Time,
-	jitter func() time.Duration,
-) Result {
+func runTarget(ctx context.Context, t preparedTarget, client *http.Client, now func() time.Time, jitter func() time.Duration) Result {
 	if err := sleepContext(ctx, jitter()); err != nil {
 		return Result{
 			Name:      t.name,
@@ -427,7 +419,7 @@ func probeTargetOnce(ctx context.Context, t preparedTarget, client *http.Client,
 		res.Error = err.Error()
 		return res, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() { _ = resp.Body.Close() }() // ignore close error on read body
 
 	res.Status = resp.StatusCode
 
@@ -438,7 +430,7 @@ func probeTargetOnce(ctx context.Context, t preparedTarget, client *http.Client,
 		return res, err
 	}
 
-	respHeaders := make(map[string]string)
+	respHeaders := make(map[string]string, len(resp.Header))
 	for k, v := range resp.Header {
 		if len(v) > 0 {
 			respHeaders[k] = v[0]
@@ -469,7 +461,7 @@ func isBlockedMetadataHost(parsedURL *url.URL) bool {
 	if host == "metadata.google.internal" || host == "metadata.goog" {
 		return true
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
+	if addr, err := netip.ParseAddr(host); err == nil { // if NO error
 		return isBlockedMetadataIP(addr)
 	}
 	return false
@@ -487,11 +479,5 @@ func blockMetadataDial(_, address string, _ syscall.RawConn) error {
 }
 
 func isBlockedMetadataIP(addr netip.Addr) bool {
-	addr = addr.Unmap().WithZone("")
-	for _, blocked := range blockedMetadataIPs {
-		if addr == blocked {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(blockedMetadataIPs, addr.Unmap().WithZone(""))
 }

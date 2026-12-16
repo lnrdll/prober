@@ -16,7 +16,7 @@ func newSummaryOutput(w io.Writer, _ string) (publisher, error) {
 	return &summaryOutput{writer: w}, nil
 }
 
-func (s *summaryOutput) Publish(prober.Result) error { return nil }
+func (*summaryOutput) Publish(prober.Result) error { return nil }
 
 func (s *summaryOutput) PublishSummary(summary prober.Summary) error {
 	_, err := fmt.Fprintf(s.writer, "Summary: total=%d passed=%d failed=%d skipped=%d duration=%s\n", summary.Total, summary.Passed, summary.Failed, summary.Skipped, summary.Duration.Round(time.Millisecond))
@@ -39,7 +39,7 @@ func (s *summaryOutput) PublishSummary(summary prober.Summary) error {
 	return nil
 }
 
-func (s *summaryOutput) Close() error { return nil }
+func (*summaryOutput) Close() error { return nil }
 
 func failureReason(res prober.Result) string {
 	reason := res.Error

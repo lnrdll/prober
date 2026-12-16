@@ -1,3 +1,4 @@
+// Package cmd defines the prober command-line interface.
 package cmd
 
 import (
@@ -24,5 +25,5 @@ func newRootCmd(info buildInfo, opts ...prober.Option) *cobra.Command {
 
 func addConfigFlag(command *cobra.Command, target *string) {
 	command.Flags().StringVarP(target, "config", "c", "", "Path to the target manifest YAML file")
-	_ = command.MarkFlagRequired("config")
+	_ = command.MarkFlagRequired("config") // "config" was just registered above
 }

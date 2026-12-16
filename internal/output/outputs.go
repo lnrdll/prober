@@ -1,3 +1,5 @@
+// Package output manages probe result and summary output adapters and their
+// CLI flags.
 package output
 
 import (
@@ -18,18 +20,23 @@ const (
 	defaultStatsDAddr = "127.0.0.1:8125"
 
 	outputSummary       = "summary"
-	outputJunit         = "junit"
+	outputJUnit         = "junit"
 	outputStdout        = "stdout"
 	outputFile          = "file"
-	outputStatsdDatadog = "statsd-datadog"
-	outputStatsdGCP     = "statsd-gcp"
+	outputStatsDDatadog = "statsd-datadog"
+	outputStatsDGCP     = "statsd-gcp"
 )
 
+// publisher receives individual probe results and releases resources on Close.
 type publisher interface {
+	// Publish writes one probe result to the underlying destination.
 	Publish(res prober.Result) error
+	// Close flushes and releases resources held by the publisher.
 	Close() error
 }
 
+// summaryPublisher is optionally implemented by publishers that also emit a
+// final run summary before Close.
 type summaryPublisher interface {
 	PublishSummary(summary prober.Summary) error
 }
@@ -54,7 +61,7 @@ var catalog = []catalogEntry{
 		construct: newSummaryOutput,
 	},
 	{
-		name:      outputJunit,
+		name:      outputJUnit,
 		construct: newJUnitOutput,
 		setting: &settingSpec{
 			defaultValue: defaultJUnitPath,
@@ -74,7 +81,7 @@ var catalog = []catalogEntry{
 		},
 	},
 	{
-		name:      outputStatsdDatadog,
+		name:      outputStatsDDatadog,
 		construct: newDatadogPublisher,
 		setting: &settingSpec{
 			defaultValue: defaultStatsDAddr,
@@ -82,7 +89,7 @@ var catalog = []catalogEntry{
 		},
 	},
 	{
-		name:      outputStatsdGCP,
+		name:      outputStatsDGCP,
 		construct: newGCPPublisher,
 		setting: &settingSpec{
 			defaultValue: defaultStatsDAddr,

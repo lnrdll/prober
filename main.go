@@ -1,3 +1,4 @@
+// Command prober probes HTTP(S) targets defined in a YAML manifest.
 package main
 
 import (

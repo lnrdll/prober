@@ -6,7 +6,6 @@ import (
 
 	"github.com/lnrdll/prober/internal/output"
 	"github.com/lnrdll/prober/internal/prober"
-
 	"github.com/spf13/cobra"
 )
 

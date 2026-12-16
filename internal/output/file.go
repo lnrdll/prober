@@ -14,7 +14,7 @@ type filePublisher struct {
 }
 
 func newFilePublisher(_ io.Writer, path string) (publisher, error) {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- user-supplied output path from CLI
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ type fileLogSchema struct {
 }
 
 func (p *filePublisher) Publish(res prober.Result) error {
-	bytes, err := json.Marshal(fileLogSchema{
+	data, err := json.Marshal(fileLogSchema{
 		Timestamp:       res.Timestamp.Format(time.RFC3339),
 		URL:             res.URL,
 		Up:              res.Up,
@@ -46,7 +46,7 @@ func (p *filePublisher) Publish(res prober.Result) error {
 	if err != nil {
 		return err
 	}
-	_, err = p.file.Write(append(bytes, '\n'))
+	_, err = p.file.Write(append(data, '\n'))
 	return err
 }
 

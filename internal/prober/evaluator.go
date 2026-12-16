@@ -42,7 +42,7 @@ func newCELEnv() (*cel.Env, error) {
 func compileAssertions(targetName string, exprs []string) (assertionSet, error) {
 	env, err := sharedCELEnv()
 	if err != nil {
-		return assertionSet{}, fmt.Errorf("failed to build restricted CEL env: %w", err)
+		return assertionSet{}, fmt.Errorf("build CEL env: %w", err)
 	}
 
 	if len(exprs) == 0 {

@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 func zeroJitter() time.Duration { return 0 }
@@ -28,153 +28,196 @@ func tlsServerRootCAs(server *httptest.Server) *x509.CertPool {
 	return pool
 }
 
-func TestProbeTarget(t *testing.T) {
+func executeSingleManifest(t *testing.T, content string) Result {
+	t.Helper()
+	plan, err := Prepare(writeManifestFile(t, content))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+	summary := Execute(t.Context(), plan, nil, WithoutStagger())
+	if len(summary.Results) != 1 {
+		t.Fatalf("Execute() returned %d results, want 1", len(summary.Results))
+	}
+	return summary.Results[0]
+}
+
+func runSingleManifest(t *testing.T, r runner, content string) Result {
+	t.Helper()
+	plan, err := Prepare(writeManifestFile(t, content))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+	summary := r.execute(t.Context(), plan, nil)
+	if len(summary.Results) != 1 {
+		t.Fatalf("runner.execute() returned %d results, want 1", len(summary.Results))
+	}
+	return summary.Results[0]
+}
+
+func TestProbeTargetDefaultsMethodToGet(t *testing.T) {
 	t.Parallel()
+	var gotMethod string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-	executeManifest := func(t *testing.T, content string) Result {
-		t.Helper()
-		plan, err := Prepare(writeManifestFile(t, content))
-		require.NoError(t, err)
-		summary := Execute(context.Background(), plan, nil, WithoutStagger())
-		require.Len(t, summary.Results, 1)
-		return summary.Results[0]
+	res := executeSingleManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if gotMethod != http.MethodGet {
+		t.Errorf("received HTTP method = %q, want %q", gotMethod, http.MethodGet)
+	}
+	if res.Method != http.MethodGet {
+		t.Errorf("res.Method = %q, want %q", res.Method, http.MethodGet)
+	}
+}
+
+func TestProbeTargetSetsDefaultUserAgent(t *testing.T) {
+	t.Parallel()
+	var gotUA string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	res := executeSingleManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if want := "prober"; gotUA != want {
+		t.Errorf("User-Agent = %q, want %q", gotUA, want)
+	}
+}
+
+func TestProbeTargetUserAgentOverridesAndEmptyHeaders(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		headerKey     string
+		headerVal     string
+		wantUserAgent string
+	}{
+		{
+			name:          "canonical",
+			headerKey:     "User-Agent",
+			headerVal:     "custom-probe/1.0",
+			wantUserAgent: "custom-probe/1.0",
+		},
+		{
+			name:          "lowercase",
+			headerKey:     "user-agent",
+			headerVal:     "lower-probe/2.0",
+			wantUserAgent: "lower-probe/2.0",
+		},
+		{
+			name:          "uppercase",
+			headerKey:     "USER-AGENT",
+			headerVal:     "upper-probe/3.0",
+			wantUserAgent: "upper-probe/3.0",
+		},
+		{
+			name:          "empty_suppresses_default",
+			headerKey:     "user-agent",
+			headerVal:     "",
+			wantUserAgent: "",
+		},
 	}
 
-	runManifest := func(t *testing.T, r runner, content string) Result {
-		t.Helper()
-		plan, err := Prepare(writeManifestFile(t, content))
-		require.NoError(t, err)
-		summary := r.execute(context.Background(), plan, nil)
-		require.Len(t, summary.Results, 1)
-		return summary.Results[0]
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				gotUA           string
+				gotEmptyPresent bool
+				gotEmptyVal     string
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUA = r.Header.Get("User-Agent")
+				vals, ok := r.Header["X-Empty"]
+				gotEmptyPresent = ok
+				if len(vals) > 0 {
+					gotEmptyVal = vals[0]
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(server.Close)
 
-	t.Run("defaults method to GET", func(t *testing.T) {
-		t.Parallel()
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			assert.Equal(t, http.MethodGet, r.Method)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
-
-		result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-		assert.Equal(t, http.MethodGet, result.Method)
-	})
-
-	t.Run("sets User-Agent: prober", func(t *testing.T) {
-		t.Parallel()
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			assert.Equal(t, "prober", r.Header.Get("User-Agent"))
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
-
-		result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-	})
-
-	t.Run("allows case-insensitive User-Agent overrides and empty non-Host headers", func(t *testing.T) {
-		t.Parallel()
-		tests := []struct {
-			name          string
-			headerKey     string
-			headerVal     string
-			wantUserAgent string
-		}{
-			{
-				name:          "canonical User-Agent",
-				headerKey:     "User-Agent",
-				headerVal:     "custom-probe/1.0",
-				wantUserAgent: "custom-probe/1.0",
-			},
-			{
-				name:          "lowercase user-agent",
-				headerKey:     "user-agent",
-				headerVal:     "lower-probe/2.0",
-				wantUserAgent: "lower-probe/2.0",
-			},
-			{
-				name:          "uppercase USER-AGENT",
-				headerKey:     "USER-AGENT",
-				headerVal:     "upper-probe/3.0",
-				wantUserAgent: "upper-probe/3.0",
-			},
-			{
-				name:          "empty user-agent suppresses default",
-				headerKey:     "user-agent",
-				headerVal:     "",
-				wantUserAgent: "",
-			},
-		}
-
-		for _, tc := range tests {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				var (
-					gotUA           string
-					gotEmptyPresent bool
-					gotEmptyVal     string
-				)
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					gotUA = r.Header.Get("User-Agent")
-					vals, ok := r.Header["X-Empty"]
-					gotEmptyPresent = ok
-					if len(vals) > 0 {
-						gotEmptyVal = vals[0]
-					}
-					w.WriteHeader(http.StatusOK)
-				}))
-				defer server.Close()
-
-				result := executeManifest(t, fmt.Sprintf(`targets:
+			res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
       %s: %q
       x-empty: ""
 `, server.URL, tc.headerKey, tc.headerVal))
-				assert.Empty(t, result.Error)
-				assert.True(t, result.Up)
-				assert.Equal(t, tc.wantUserAgent, gotUA)
-				assert.True(t, gotEmptyPresent)
-				assert.Equal(t, "", gotEmptyVal)
-			})
-		}
-	})
+			if res.Error != "" {
+				t.Errorf("res.Error = %q, want empty", res.Error)
+			}
+			if !res.Up {
+				t.Error("res.Up = false, want true")
+			}
+			if gotUA != tc.wantUserAgent {
+				t.Errorf("User-Agent = %q, want %q", gotUA, tc.wantUserAgent)
+			}
+			if !gotEmptyPresent {
+				t.Error("X-Empty header present = false, want true")
+			}
+			if gotEmptyVal != "" {
+				t.Errorf("X-Empty header value = %q, want empty", gotEmptyVal)
+			}
+		})
+	}
+}
 
-	t.Run("clones prepared headers per attempt and omits Host from request Header map", func(t *testing.T) {
-		t.Parallel()
-		var attempts atomic.Int32
-		r := runner{
-			jitter: zeroJitter,
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				attempt := attempts.Add(1)
-				assert.Equal(t, "virtual.example.com:8080", req.Host)
-				assert.Nil(t, req.Header["Host"])
-				assert.Equal(t, "prober", req.Header.Get("User-Agent"))
-				assert.Equal(t, "alpha", req.Header.Get("X-Custom"))
-				assert.Empty(t, req.Header.Get("X-Mutated"))
+func TestProbeTargetClonesPreparedHeadersPerAttempt(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	r := runner{
+		jitter: zeroJitter,
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			attempt := attempts.Add(1)
+			if got, want := req.Host, "virtual.example.com:8080"; got != want {
+				t.Errorf("attempt %d: req.Host = %q, want %q", attempt, got, want)
+			}
+			if got := req.Header["Host"]; got != nil {
+				t.Errorf("attempt %d: req.Header[\"Host\"] = %v, want nil", attempt, got)
+			}
+			if got, want := req.Header.Get("User-Agent"), "prober"; got != want {
+				t.Errorf("attempt %d: User-Agent = %q, want %q", attempt, got, want)
+			}
+			if got, want := req.Header.Get("X-Custom"), "alpha"; got != want {
+				t.Errorf("attempt %d: X-Custom = %q, want %q", attempt, got, want)
+			}
+			if got := req.Header.Get("X-Mutated"); got != "" {
+				t.Errorf("attempt %d: X-Mutated = %q, want empty", attempt, got)
+			}
 
-				// Mutate the outgoing request headers to prove each attempt gets a fresh clone.
-				req.Header.Set("X-Custom", "mutated")
-				req.Header.Set("X-Mutated", "yes")
+			// Mutate the outgoing request headers to prove each attempt gets a fresh clone.
+			req.Header.Set("X-Custom", "mutated")
+			req.Header.Set("X-Mutated", "yes")
 
-				status := http.StatusOK
-				if attempt == 1 {
-					status = http.StatusInternalServerError
-				}
-				return &http.Response{
-					StatusCode: status,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader("")),
-				}, nil
-			},
-		}
+			status := http.StatusOK
+			if attempt == 1 {
+				status = http.StatusInternalServerError
+			}
+			return &http.Response{
+				StatusCode: status,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		},
+	}
 
-		plan, err := Prepare(writeManifestFile(t, `targets:
+	plan, err := Prepare(writeManifestFile(t, `targets:
   - name: test
     url: http://example.com
     retries: 1
@@ -184,799 +227,1048 @@ func TestProbeTarget(t *testing.T) {
     assertions:
       - status == 200
 `))
-		require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
-		for range 2 {
-			summary := r.execute(context.Background(), plan, nil)
-			require.Len(t, summary.Results, 1)
-			assert.True(t, summary.Results[0].Up)
+	for run := range 2 {
+		summary := r.execute(t.Context(), plan, nil)
+		if len(summary.Results) != 1 {
+			t.Fatalf("run %d: len(summary.Results) = %d, want 1", run, len(summary.Results))
 		}
-		assert.Equal(t, int32(3), attempts.Load())
-	})
+		if !summary.Results[0].Up {
+			t.Errorf("run %d: res.Up = false, want true", run)
+		}
+	}
+	if got, want := attempts.Load(), int32(3); got != want {
+		t.Errorf("attempts = %d, want %d", got, want)
+	}
+}
 
-	t.Run("respects custom headers", func(t *testing.T) {
-		t.Parallel()
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			assert.Equal(t, "custom-value", r.Header.Get("X-Custom-Header"))
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+func TestProbeTargetCustomHeaders(t *testing.T) {
+	t.Parallel()
+	var gotHeader string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader = r.Header.Get("X-Custom-Header")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-		result := executeManifest(t, fmt.Sprintf(`targets:
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
       X-Custom-Header: custom-value
 `, server.URL))
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-	})
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if want := "custom-value"; gotHeader != want {
+		t.Errorf("X-Custom-Header = %q, want %q", gotHeader, want)
+	}
+}
 
-	t.Run("preserves target tags on result", func(t *testing.T) {
-		t.Parallel()
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+func TestProbeTargetPreservesTags(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-		result := executeManifest(t, fmt.Sprintf(`targets:
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     tags:
       env: prod
       service: api
 `, server.URL))
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-		assert.Equal(t, map[string]string{"env": "prod", "service": "api"}, result.Tags)
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	wantTags := map[string]string{"env": "prod", "service": "api"}
+	if diff := cmp.Diff(wantTags, res.Tags); diff != "" {
+		t.Errorf("res.Tags mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestProbeTargetPreservesRawURLForUppercaseSchemes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("HTTP", func(t *testing.T) {
+		t.Parallel()
+		var requests atomic.Int32
+		var gotPath string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			gotPath = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(server.Close)
+
+		rawURL := "HTTP://" + strings.TrimPrefix(server.URL, "http://") + "/health"
+		res := executeSingleManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n", rawURL))
+		if res.Error != "" {
+			t.Errorf("res.Error = %q, want empty", res.Error)
+		}
+		if !res.Up {
+			t.Error("res.Up = false, want true")
+		}
+		if res.URL != rawURL {
+			t.Errorf("res.URL = %q, want %q", res.URL, rawURL)
+		}
+		if gotPath != "/health" {
+			t.Errorf("request path = %q, want %q", gotPath, "/health")
+		}
+		if got := requests.Load(); got != 1 {
+			t.Errorf("requests = %d, want 1", got)
+		}
 	})
 
-	t.Run("preserves raw URL string for uppercase schemes", func(t *testing.T) {
+	t.Run("HTTPS", func(t *testing.T) {
 		t.Parallel()
+		var requests atomic.Int32
+		var gotPath string
+		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			gotPath = r.URL.Path
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(tlsServer.Close)
 
-		t.Run("HTTP", func(t *testing.T) {
+		rawURL := "HTTPS://" + strings.TrimPrefix(tlsServer.URL, "https://") + "/health"
+		r := runner{
+			jitter:  zeroJitter,
+			rootCAs: tlsServerRootCAs(tlsServer),
+		}
+		res := runSingleManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n", rawURL))
+		if res.Error != "" {
+			t.Errorf("res.Error = %q, want empty", res.Error)
+		}
+		if !res.Up {
+			t.Error("res.Up = false, want true")
+		}
+		if res.URL != rawURL {
+			t.Errorf("res.URL = %q, want %q", res.URL, rawURL)
+		}
+		if gotPath != "/health" {
+			t.Errorf("request path = %q, want %q", gotPath, "/health")
+		}
+		if got := requests.Load(); got != 1 {
+			t.Errorf("requests = %d, want 1", got)
+		}
+	})
+}
+
+func TestProbeTargetTimeoutDeadlines(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		manifest string
+		want     time.Duration
+	}{
+		{
+			name:     "omitted_defaults_to_60s",
+			manifest: "targets:\n  - name: test\n    url: http://example.com\n",
+			want:     60 * time.Second,
+		},
+		{
+			name:     "zero_defaults_to_60s",
+			manifest: "targets:\n  - name: test\n    url: http://example.com\n    timeout: 0\n",
+			want:     60 * time.Second,
+		},
+		{
+			name:     "explicit_30s",
+			manifest: "targets:\n  - name: test\n    url: http://example.com\n    timeout: 30\n",
+			want:     30 * time.Second,
+		},
+		{
+			name:     "explicit_120s",
+			manifest: "targets:\n  - name: test\n    url: http://example.com\n    timeout: 120\n",
+			want:     120 * time.Second,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var requests atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				assert.Equal(t, "/health", r.URL.Path)
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer server.Close()
-
-			rawURL := "HTTP://" + strings.TrimPrefix(server.URL, "http://") + "/health"
-			result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n", rawURL))
-			assert.Empty(t, result.Error)
-			assert.True(t, result.Up)
-			assert.Equal(t, rawURL, result.URL)
-			assert.Equal(t, int32(1), requests.Load())
-		})
-
-		t.Run("HTTPS", func(t *testing.T) {
-			t.Parallel()
-			var requests atomic.Int32
-			tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				assert.Equal(t, "/health", r.URL.Path)
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer tlsServer.Close()
-
-			rawURL := "HTTPS://" + strings.TrimPrefix(tlsServer.URL, "https://") + "/health"
-			r := runner{
-				jitter:  zeroJitter,
-				rootCAs: tlsServerRootCAs(tlsServer),
-			}
-			result := runManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n", rawURL))
-			assert.Empty(t, result.Error)
-			assert.True(t, result.Up)
-			assert.Equal(t, rawURL, result.URL)
-			assert.Equal(t, int32(1), requests.Load())
-		})
-	})
-
-	t.Run("applies default and explicit timeout deadlines to request context", func(t *testing.T) {
-		t.Parallel()
-		tests := []struct {
-			name     string
-			manifest string
-			expected time.Duration
-		}{
-			{
-				name:     "omitted timeout defaults to 60s",
-				manifest: "targets:\n  - name: test\n    url: http://example.com\n",
-				expected: 60 * time.Second,
-			},
-			{
-				name:     "zero timeout defaults to 60s",
-				manifest: "targets:\n  - name: test\n    url: http://example.com\n    timeout: 0\n",
-				expected: 60 * time.Second,
-			},
-			{
-				name:     "explicit 30s timeout",
-				manifest: "targets:\n  - name: test\n    url: http://example.com\n    timeout: 30\n",
-				expected: 30 * time.Second,
-			},
-			{
-				name:     "explicit 120s timeout",
-				manifest: "targets:\n  - name: test\n    url: http://example.com\n    timeout: 120\n",
-				expected: 120 * time.Second,
-			},
-		}
-
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				t.Parallel()
-				var (
-					deadline   time.Time
-					hasDL      bool
-					capturedAt time.Time
-				)
-				r := runner{
-					jitter: zeroJitter,
-					roundTrip: func(req *http.Request) (*http.Response, error) {
-						deadline, hasDL = req.Context().Deadline()
-						capturedAt = time.Now()
-						return &http.Response{
-							StatusCode: http.StatusOK,
-							Header:     make(http.Header),
-							Body:       io.NopCloser(strings.NewReader("")),
-						}, nil
-					},
-				}
-
-				before := time.Now()
-				result := runManifest(t, r, tt.manifest)
-				assert.Empty(t, result.Error)
-				assert.True(t, result.Up)
-				require.True(t, hasDL)
-				assert.False(t, deadline.Before(before.Add(tt.expected)), "deadline %v was earlier than %v", deadline, before.Add(tt.expected))
-				assert.False(t, deadline.After(capturedAt.Add(tt.expected)), "deadline %v was later than %v", deadline, capturedAt.Add(tt.expected))
-			})
-		}
-	})
-
-	t.Run("blocks SSRF metadata hosts without sending or retrying", func(t *testing.T) {
-		t.Parallel()
-		ssrfHosts := []string{
-			"http://169.254.169.254/latest/meta-data/",
-			"HTTP://169.254.169.254/latest/meta-data/",
-			"http://METADATA.google.internal/computeMetadata/v1/",
-			"http://metadata.google.internal./computeMetadata/v1/",
-			"http://metadata.goog/computeMetadata/v1/",
-			"http://[::ffff:169.254.169.254]/latest/meta-data/",
-			"http://[fd00:ec2::254]/latest/meta-data/",
-			"http://169.254.170.2/v2/credentials",
-			"http://100.100.100.200/latest/meta-data/",
-		}
-		for _, host := range ssrfHosts {
-			t.Run(fmt.Sprintf("blocks %s", host), func(t *testing.T) {
-				t.Parallel()
-				var requests atomic.Int32
-				r := runner{
-					jitter: zeroJitter,
-					roundTrip: func(req *http.Request) (*http.Response, error) {
-						requests.Add(1)
-						return nil, fmt.Errorf("unexpected request to %s", req.URL)
-					},
-				}
-
-				result := runManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n    retries: 2\n", host))
-				assert.Equal(t, errSSRFBlocked.Error(), result.Error)
-				assert.False(t, result.Up)
-				assert.Equal(t, int32(0), requests.Load())
-			})
-		}
-	})
-
-	t.Run("stops retrying on wrapped errSSRFBlocked but retries errors mentioning SSRF Alert", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("wrapped errSSRFBlocked stops after first attempt", func(t *testing.T) {
-			t.Parallel()
-			var attempts atomic.Int32
+			var (
+				deadline   time.Time
+				hasDL      bool
+				capturedAt time.Time
+			)
 			r := runner{
 				jitter: zeroJitter,
 				roundTrip: func(req *http.Request) (*http.Response, error) {
-					attempts.Add(1)
-					return nil, fmt.Errorf("dial blocked: %w", errSSRFBlocked)
-				},
-			}
-
-			result := runManifest(t, r, `targets:
-  - name: test
-    url: http://example.com
-    retries: 2
-`)
-			assert.False(t, result.Up)
-			assert.Equal(t, errSSRFBlocked.Error(), result.Error)
-			assert.Equal(t, int32(1), attempts.Load())
-		})
-
-		t.Run("unrelated error containing SSRF Alert still retries all attempts", func(t *testing.T) {
-			t.Parallel()
-			var attempts atomic.Int32
-			r := runner{
-				jitter: zeroJitter,
-				roundTrip: func(req *http.Request) (*http.Response, error) {
-					attempts.Add(1)
-					return nil, errors.New("upstream proxy: SSRF Alert banner")
-				},
-			}
-
-			result := runManifest(t, r, `targets:
-  - name: test
-    url: http://example.com
-    retries: 2
-`)
-			assert.False(t, result.Up)
-			assert.Contains(t, result.Error, "upstream proxy: SSRF Alert banner")
-			assert.Equal(t, int32(3), attempts.Load())
-		})
-	})
-
-	t.Run("enforces dial-time SSRF protection across resolved IPs", func(t *testing.T) {
-		t.Parallel()
-
-		blockedIPs := []string{
-			"169.254.169.254",
-			"::ffff:169.254.169.254",
-			"fd00:ec2::254",
-			"169.254.170.2",
-			"100.100.100.200",
-		}
-		for _, ip := range blockedIPs {
-			t.Run("blocks resolved "+ip+" without retrying", func(t *testing.T) {
-				t.Parallel()
-				var lookups atomic.Int32
-				addr := netip.MustParseAddr(ip)
-				r := runner{
-					jitter: zeroJitter,
-					lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-						lookups.Add(1)
-						assert.Equal(t, "metadata-alias.test", host)
-						return []netip.Addr{addr}, nil
-					},
-				}
-
-				result := runManifest(t, r, `targets:
-  - name: test
-    url: http://metadata-alias.test:80/latest/meta-data/
-    retries: 2
-`)
-				assert.False(t, result.Up)
-				assert.Equal(t, errSSRFBlocked.Error(), result.Error)
-				assert.Equal(t, int32(1), lookups.Load())
-			})
-		}
-
-		multiIPCases := []struct {
-			name  string
-			addrs []netip.Addr
-		}{
-			{
-				name: "allowed then blocked metadata IP",
-				addrs: []netip.Addr{
-					netip.MustParseAddr("127.0.0.1"),
-					netip.MustParseAddr("169.254.169.254"),
-				},
-			},
-			{
-				name: "blocked metadata IP then allowed",
-				addrs: []netip.Addr{
-					netip.MustParseAddr("fd00:ec2::254"),
-					netip.MustParseAddr("127.0.0.1"),
-				},
-			},
-		}
-		for _, tc := range multiIPCases {
-			t.Run("rejects multi-IP response with "+tc.name, func(t *testing.T) {
-				t.Parallel()
-				var requests atomic.Int32
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					requests.Add(1)
-					w.WriteHeader(http.StatusOK)
-				}))
-				defer server.Close()
-
-				_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
-				require.NoError(t, err)
-
-				var lookups atomic.Int32
-				r := runner{
-					jitter: zeroJitter,
-					lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-						lookups.Add(1)
-						assert.Equal(t, "rebind.test", host)
-						return tc.addrs, nil
-					},
-				}
-
-				result := runManifest(t, r, fmt.Sprintf(`targets:
-  - name: test
-    url: http://rebind.test:%s/
-    retries: 2
-`, port))
-				assert.False(t, result.Up)
-				assert.Equal(t, errSSRFBlocked.Error(), result.Error)
-				assert.Equal(t, int32(1), lookups.Load())
-				assert.Equal(t, int32(0), requests.Load())
-			})
-		}
-
-		t.Run("allows resolved IPv4 loopback address", func(t *testing.T) {
-			t.Parallel()
-			var requests atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer server.Close()
-
-			_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
-			require.NoError(t, err)
-
-			var lookups atomic.Int32
-			r := runner{
-				jitter: zeroJitter,
-				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-					lookups.Add(1)
-					assert.Equal(t, "allowed.test", host)
-					return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-				},
-			}
-
-			result := runManifest(t, r, fmt.Sprintf(`targets:
-  - name: test
-    url: http://allowed.test:%s/
-`, port))
-			assert.Empty(t, result.Error)
-			assert.True(t, result.Up)
-			assert.Equal(t, int32(1), lookups.Load())
-			assert.Equal(t, int32(1), requests.Load())
-		})
-
-		t.Run("allows resolved IPv6 loopback address", func(t *testing.T) {
-			t.Parallel()
-			ln, err := net.Listen("tcp6", "[::1]:0")
-			require.NoError(t, err)
-
-			var requests atomic.Int32
-			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				w.WriteHeader(http.StatusOK)
-			}))
-			server.Listener = ln
-			server.Start()
-			defer server.Close()
-
-			_, port, err := net.SplitHostPort(ln.Addr().String())
-			require.NoError(t, err)
-
-			var lookups atomic.Int32
-			r := runner{
-				jitter: zeroJitter,
-				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-					lookups.Add(1)
-					assert.Equal(t, "allowed-v6.test", host)
-					return []netip.Addr{netip.MustParseAddr("::1")}, nil
-				},
-			}
-
-			result := runManifest(t, r, fmt.Sprintf(`targets:
-  - name: test
-    url: http://allowed-v6.test:%s/
-`, port))
-			assert.Empty(t, result.Error)
-			assert.True(t, result.Up)
-			assert.Equal(t, int32(1), lookups.Load())
-			assert.Equal(t, int32(1), requests.Load())
-		})
-
-		t.Run("dials fallback candidate when first allowed address fails", func(t *testing.T) {
-			t.Parallel()
-			var requests atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer server.Close()
-
-			_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
-			require.NoError(t, err)
-
-			r := runner{
-				jitter: zeroJitter,
-				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-					assert.Equal(t, "fallback.test", host)
-					return []netip.Addr{
-						netip.MustParseAddr("::1"),
-						netip.MustParseAddr("127.0.0.1"),
+					deadline, hasDL = req.Context().Deadline()
+					capturedAt = time.Now()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
 					}, nil
 				},
 			}
 
-			result := runManifest(t, r, fmt.Sprintf(`targets:
-  - name: test
-    url: http://fallback.test:%s/
-`, port))
-			assert.Empty(t, result.Error)
-			assert.True(t, result.Up)
-			assert.Equal(t, int32(1), requests.Load())
+			before := time.Now()
+			res := runSingleManifest(t, r, tc.manifest)
+			if res.Error != "" {
+				t.Errorf("res.Error = %q, want empty", res.Error)
+			}
+			if !res.Up {
+				t.Error("res.Up = false, want true")
+			}
+			if !hasDL {
+				t.Fatal("req.Context().Deadline() hasDL = false, want true")
+			}
+			if minDL := before.Add(tc.want); deadline.Before(minDL) {
+				t.Errorf("request deadline %v is earlier than %v", deadline, minDL)
+			}
+			if maxDL := capturedAt.Add(tc.want); deadline.After(maxDL) {
+				t.Errorf("request deadline %v is later than %v", deadline, maxDL)
+			}
 		})
-	})
+	}
+}
 
-	t.Run("captures status/body/headers/latency basics", func(t *testing.T) {
-		t.Parallel()
-		expectedBody := "Hello, Prober!"
-		expectedHeaderKey := "X-Response-Header"
-		expectedHeaderValue := "response-value"
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set(expectedHeaderKey, expectedHeaderValue)
-			w.WriteHeader(http.StatusTeapot)
-			_, _ = w.Write([]byte(expectedBody))
-		}))
-		defer server.Close()
+func TestProbeTargetBlocksSSRFMetadataHosts(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		rawURL string
+	}{
+		{name: "aws_ipv4", rawURL: "http://169.254.169.254/latest/meta-data/"},
+		{name: "aws_ipv4_uppercase_scheme", rawURL: "HTTP://169.254.169.254/latest/meta-data/"},
+		{name: "gcp_uppercase_host", rawURL: "http://METADATA.google.internal/computeMetadata/v1/"},
+		{name: "gcp_trailing_dot", rawURL: "http://metadata.google.internal./computeMetadata/v1/"},
+		{name: "gcp_short_host", rawURL: "http://metadata.goog/computeMetadata/v1/"},
+		{name: "ipv4_mapped_ipv6", rawURL: "http://[::ffff:169.254.169.254]/latest/meta-data/"},
+		{name: "aws_ipv6", rawURL: "http://[fd00:ec2::254]/latest/meta-data/"},
+		{name: "ecs_metadata", rawURL: "http://169.254.170.2/v2/credentials"},
+		{name: "alibaba_metadata", rawURL: "http://100.100.100.200/latest/meta-data/"},
+	}
 
-		result := executeManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			r := runner{
+				jitter: zeroJitter,
+				roundTrip: func(req *http.Request) (*http.Response, error) {
+					requests.Add(1)
+					return nil, fmt.Errorf("unexpected request to %s", req.URL)
+				},
+			}
 
-		assert.Empty(t, result.Error)
-		assert.False(t, result.Up) // 418 fails the default assertion
-		assert.Equal(t, "status >= 200 && status < 400", result.FailedAssertion)
-		assert.Equal(t, http.StatusTeapot, result.Status)
-		assert.Contains(t, result.Body, expectedBody) // Body is truncated to 1024 bytes
-		assert.Contains(t, result.Headers, expectedHeaderKey)
-		assert.Equal(t, expectedHeaderValue, result.Headers[expectedHeaderKey])
-		assert.GreaterOrEqual(t, result.LatencyMS, int64(0))
-	})
+			res := runSingleManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %q\n    retries: 2\n", tc.rawURL))
+			if got, want := res.Error, errSSRFBlocked.Error(); got != want {
+				t.Errorf("probe(%q) Error = %q, want %q", tc.rawURL, got, want)
+			}
+			if res.Up {
+				t.Errorf("probe(%q) Up = true, want false", tc.rawURL)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Errorf("probe(%q) sent %d requests, want 0", tc.rawURL, got)
+			}
+		})
+	}
+}
 
-	t.Run("marks Up=false and FailedAssertion on failed assertion", func(t *testing.T) {
-		t.Parallel()
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+func TestProbeTargetStopsRetryingOnWrappedSSRFError(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	r := runner{
+		jitter: zeroJitter,
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return nil, fmt.Errorf("dial blocked: %w", errSSRFBlocked)
+		},
+	}
 
-		result := executeManifest(t, fmt.Sprintf(`targets:
+	res := runSingleManifest(t, r, `targets:
+  - name: test
+    url: http://example.com
+    retries: 2
+`)
+	if res.Up {
+		t.Error("res.Up = true, want false")
+	}
+	if got, want := res.Error, errSSRFBlocked.Error(); got != want {
+		t.Errorf("res.Error = %q, want %q", got, want)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Errorf("attempts = %d, want 1", got)
+	}
+}
+
+func TestProbeTargetRetriesUnrelatedSSRFAlertText(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	r := runner{
+		jitter: zeroJitter,
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return nil, errors.New("upstream proxy: SSRF Alert banner")
+		},
+	}
+
+	res := runSingleManifest(t, r, `targets:
+  - name: test
+    url: http://example.com
+    retries: 2
+`)
+	if res.Up {
+		t.Error("res.Up = true, want false")
+	}
+	if want := "upstream proxy: SSRF Alert banner"; !strings.Contains(res.Error, want) {
+		t.Errorf("res.Error = %q, want substring %q", res.Error, want)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Errorf("attempts = %d, want 3", got)
+	}
+}
+
+func TestProbeTargetBlocksResolvedMetadataIPs(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		ip   string
+	}{
+		{name: "aws_ipv4", ip: "169.254.169.254"},
+		{name: "ipv4_mapped_ipv6", ip: "::ffff:169.254.169.254"},
+		{name: "aws_ipv6", ip: "fd00:ec2::254"},
+		{name: "ecs_metadata", ip: "169.254.170.2"},
+		{name: "alibaba_metadata", ip: "100.100.100.200"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var lookups atomic.Int32
+			addr := netip.MustParseAddr(tc.ip)
+			r := runner{
+				jitter: zeroJitter,
+				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+					lookups.Add(1)
+					if host != "metadata-alias.test" {
+						t.Errorf("lookupIP host = %q, want %q", host, "metadata-alias.test")
+					}
+					return []netip.Addr{addr}, nil
+				},
+			}
+
+			res := runSingleManifest(t, r, `targets:
+  - name: test
+    url: http://metadata-alias.test:80/latest/meta-data/
+    retries: 2
+`)
+			if res.Up {
+				t.Error("res.Up = true, want false")
+			}
+			if got, want := res.Error, errSSRFBlocked.Error(); got != want {
+				t.Errorf("res.Error = %q, want %q", got, want)
+			}
+			if got := lookups.Load(); got != 1 {
+				t.Errorf("lookups = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestProbeTargetRejectsMultiIPResponseWithBlockedMetadataIP(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		addrs []netip.Addr
+	}{
+		{
+			name: "allowed_then_blocked",
+			addrs: []netip.Addr{
+				netip.MustParseAddr("127.0.0.1"),
+				netip.MustParseAddr("169.254.169.254"),
+			},
+		},
+		{
+			name: "blocked_then_allowed",
+			addrs: []netip.Addr{
+				netip.MustParseAddr("fd00:ec2::254"),
+				netip.MustParseAddr("127.0.0.1"),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(server.Close)
+
+			_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+			if err != nil {
+				t.Fatalf("Setup: net.SplitHostPort(%q): %v", server.URL, err)
+			}
+
+			var lookups atomic.Int32
+			r := runner{
+				jitter: zeroJitter,
+				lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+					lookups.Add(1)
+					if host != "rebind.test" {
+						t.Errorf("lookupIP host = %q, want %q", host, "rebind.test")
+					}
+					return tc.addrs, nil
+				},
+			}
+
+			res := runSingleManifest(t, r, fmt.Sprintf(`targets:
+  - name: test
+    url: http://rebind.test:%s/
+    retries: 2
+`, port))
+			if res.Up {
+				t.Error("res.Up = true, want false")
+			}
+			if got, want := res.Error, errSSRFBlocked.Error(); got != want {
+				t.Errorf("res.Error = %q, want %q", got, want)
+			}
+			if got := lookups.Load(); got != 1 {
+				t.Errorf("lookups = %d, want 1", got)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Errorf("requests = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestProbeTargetAllowsResolvedIPv4Loopback(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatalf("Setup: net.SplitHostPort(%q): %v", server.URL, err)
+	}
+
+	var lookups atomic.Int32
+	r := runner{
+		jitter: zeroJitter,
+		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			lookups.Add(1)
+			if host != "allowed.test" {
+				t.Errorf("lookupIP host = %q, want %q", host, "allowed.test")
+			}
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	}
+
+	res := runSingleManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: http://allowed.test:%s/\n", port))
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Errorf("lookups = %d, want 1", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("requests = %d, want 1", got)
+	}
+}
+
+func TestProbeTargetAllowsResolvedIPv6Loopback(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatalf("Setup: net.Listen(tcp6): %v", err)
+	}
+
+	var requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.Listener = ln
+	server.Start()
+	t.Cleanup(server.Close)
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Setup: net.SplitHostPort(%q): %v", ln.Addr().String(), err)
+	}
+
+	var lookups atomic.Int32
+	r := runner{
+		jitter: zeroJitter,
+		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			lookups.Add(1)
+			if host != "allowed-v6.test" {
+				t.Errorf("lookupIP host = %q, want %q", host, "allowed-v6.test")
+			}
+			return []netip.Addr{netip.MustParseAddr("::1")}, nil
+		},
+	}
+
+	res := runSingleManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: http://allowed-v6.test:%s/\n", port))
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Errorf("lookups = %d, want 1", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("requests = %d, want 1", got)
+	}
+}
+
+func TestProbeTargetDialsFallbackCandidate(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatalf("Setup: net.SplitHostPort(%q): %v", server.URL, err)
+	}
+
+	r := runner{
+		jitter: zeroJitter,
+		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host != "fallback.test" {
+				t.Errorf("lookupIP host = %q, want %q", host, "fallback.test")
+			}
+			return []netip.Addr{
+				netip.MustParseAddr("::1"),
+				netip.MustParseAddr("127.0.0.1"),
+			}, nil
+		},
+	}
+
+	res := runSingleManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: http://fallback.test:%s/\n", port))
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("requests = %d, want 1", got)
+	}
+}
+
+func TestProbeTargetCapturesResponseBasics(t *testing.T) {
+	t.Parallel()
+	wantBody := "Hello, Prober!"
+	wantHeaderKey := "X-Response-Header"
+	wantHeaderValue := "response-value"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(wantHeaderKey, wantHeaderValue)
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte(wantBody)) // test server response write
+	}))
+	t.Cleanup(server.Close)
+
+	res := executeSingleManifest(t, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", server.URL))
+
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if res.Up {
+		t.Error("res.Up = true for 418, want false")
+	}
+	if got, want := res.FailedAssertion, "status >= 200 && status < 400"; got != want {
+		t.Errorf("res.FailedAssertion = %q, want %q", got, want)
+	}
+	if res.Status != http.StatusTeapot {
+		t.Errorf("res.Status = %d, want %d", res.Status, http.StatusTeapot)
+	}
+	if !strings.Contains(res.Body, wantBody) {
+		t.Errorf("res.Body = %q, want substring %q", res.Body, wantBody)
+	}
+	if got, ok := res.Headers[wantHeaderKey]; !ok || got != wantHeaderValue {
+		t.Errorf("res.Headers[%q] = (%q, %v), want (%q, true)", wantHeaderKey, got, ok, wantHeaderValue)
+	}
+	if res.LatencyMS < 0 {
+		t.Errorf("res.LatencyMS = %d, want >= 0", res.LatencyMS)
+	}
+}
+
+func TestProbeTargetFailedAssertion(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     assertions:
       - status == 404
 `, server.URL))
 
-		assert.Empty(t, result.Error)
-		assert.False(t, result.Up)
-		assert.Equal(t, "status == 404", result.FailedAssertion)
-	})
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if res.Up {
+		t.Error("res.Up = true, want false")
+	}
+	if got, want := res.FailedAssertion, "status == 404"; got != want {
+		t.Errorf("res.FailedAssertion = %q, want %q", got, want)
+	}
+}
 
-	t.Run("handles timeout/cancel path", func(t *testing.T) {
-		t.Parallel()
-		r := runner{
-			jitter: zeroJitter,
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				<-req.Context().Done()
-				return nil, req.Context().Err()
-			},
-		}
+func TestProbeTargetTimeoutAndCancel(t *testing.T) {
+	t.Parallel()
+	r := runner{
+		jitter: zeroJitter,
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		},
+	}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		defer cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
 
-		plan, err := Prepare(writeManifestFile(t, "targets:\n  - name: slow\n    url: http://example.com\n    timeout: 10\n"))
-		require.NoError(t, err)
-		summary := r.execute(ctx, plan, nil)
-		require.Len(t, summary.Results, 1)
-		result := summary.Results[0]
+	plan, err := Prepare(writeManifestFile(t, "targets:\n  - name: slow\n    url: http://example.com\n    timeout: 10\n"))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+	summary := r.execute(ctx, plan, nil)
+	if len(summary.Results) != 1 {
+		t.Fatalf("len(summary.Results) = %d, want 1", len(summary.Results))
+	}
+	res := summary.Results[0]
 
-		assert.NotEmpty(t, result.Error)
-		assert.Contains(t, result.Error, "context deadline exceeded")
-		assert.False(t, result.Up)
-	})
+	if !strings.Contains(res.Error, "context deadline exceeded") {
+		t.Errorf("res.Error = %q, want substring %q", res.Error, "context deadline exceeded")
+	}
+	if res.Up {
+		t.Error("res.Up = true, want false")
+	}
+}
 
-	t.Run("handles body read errors", func(t *testing.T) {
-		t.Parallel()
-		r := runner{
-			jitter: zeroJitter,
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       failingReadCloser{err: errors.New("connection reset by peer")},
-				}, nil
-			},
-		}
+func TestProbeTargetBodyReadError(t *testing.T) {
+	t.Parallel()
+	r := runner{
+		jitter: zeroJitter,
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       failingReadCloser{err: errors.New("connection reset by peer")},
+			}, nil
+		},
+	}
 
-		result := runManifest(t, r, "targets:\n  - name: test\n    url: http://example.com\n")
-		assert.False(t, result.Up)
-		assert.Contains(t, result.Error, "connection reset by peer")
-	})
+	res := runSingleManifest(t, r, "targets:\n  - name: test\n    url: http://example.com\n")
+	if res.Up {
+		t.Error("res.Up = true, want false")
+	}
+	if want := "connection reset by peer"; !strings.Contains(res.Error, want) {
+		t.Errorf("res.Error = %q, want substring %q", res.Error, want)
+	}
+}
 
-	t.Run("handles request body", func(t *testing.T) {
-		t.Parallel()
-		expectedBody := "request body content"
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			reqBody, err := io.ReadAll(r.Body)
-			assert.NoError(t, err)
-			assert.Equal(t, expectedBody, string(reqBody))
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+func TestProbeTargetRequestBody(t *testing.T) {
+	t.Parallel()
+	wantBody := "request body content"
+	var gotBody string
+	var readErr error
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		readErr = err
+		gotBody = string(data)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-		result := executeManifest(t, fmt.Sprintf(`targets:
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     method: POST
     body: %q
-`, server.URL, expectedBody))
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-	})
+`, server.URL, wantBody))
+	if readErr != nil {
+		t.Errorf("server io.ReadAll(r.Body) returned error: %v", readErr)
+	}
+	if gotBody != wantBody {
+		t.Errorf("request body = %q, want %q", gotBody, wantBody)
+	}
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+}
 
-	t.Run("handles SSL information capture", func(t *testing.T) {
-		t.Parallel()
-		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer tlsServer.Close()
+func TestProbeTargetCapturesSSLInfo(t *testing.T) {
+	t.Parallel()
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(tlsServer.Close)
 
-		r := runner{
-			jitter:  zeroJitter,
-			rootCAs: tlsServerRootCAs(tlsServer),
-		}
-		result := runManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", tlsServer.URL))
+	r := runner{
+		jitter:  zeroJitter,
+		rootCAs: tlsServerRootCAs(tlsServer),
+	}
+	res := runSingleManifest(t, r, fmt.Sprintf("targets:\n  - name: test\n    url: %s\n", tlsServer.URL))
 
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-		assert.GreaterOrEqual(t, result.SSLDaysLeft, 0)
-		assert.NotEmpty(t, result.SSLIssuer)
-		assert.NotEmpty(t, result.SSLSubject)
-	})
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if res.SSLDaysLeft < 0 {
+		t.Errorf("res.SSLDaysLeft = %d, want >= 0", res.SSLDaysLeft)
+	}
+	if res.SSLIssuer == "" {
+		t.Error("res.SSLIssuer = \"\", want non-empty")
+	}
+	if res.SSLSubject == "" {
+		t.Error("res.SSLSubject = \"\", want non-empty")
+	}
+}
 
-	t.Run("routes verified TLS probes through newBaseTransport and newSafeDialContext", func(t *testing.T) {
-		t.Parallel()
-		var requests atomic.Int32
-		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requests.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer tlsServer.Close()
+func TestProbeTargetVerifiedTLSUsesSafeDial(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(tlsServer.Close)
 
-		_, port, err := net.SplitHostPort(strings.TrimPrefix(tlsServer.URL, "https://"))
-		require.NoError(t, err)
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(tlsServer.URL, "https://"))
+	if err != nil {
+		t.Fatalf("Setup: net.SplitHostPort(%q): %v", tlsServer.URL, err)
+	}
 
-		var allowedLookups atomic.Int32
-		allowedRunner := runner{
-			jitter:  zeroJitter,
-			rootCAs: tlsServerRootCAs(tlsServer),
-			lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-				allowedLookups.Add(1)
-				assert.Equal(t, "example.com", host)
-				return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-			},
-		}
-		allowedRes := runManifest(t, allowedRunner, fmt.Sprintf("targets:\n  - name: verified-tls\n    url: https://example.com:%s/\n", port))
-		assert.Empty(t, allowedRes.Error)
-		assert.True(t, allowedRes.Up)
-		assert.Equal(t, int32(1), allowedLookups.Load())
-		assert.Equal(t, int32(1), requests.Load())
+	var allowedLookups atomic.Int32
+	allowedRunner := runner{
+		jitter:  zeroJitter,
+		rootCAs: tlsServerRootCAs(tlsServer),
+		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			allowedLookups.Add(1)
+			if host != "example.com" {
+				t.Errorf("allowed lookupIP host = %q, want %q", host, "example.com")
+			}
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	}
+	allowedRes := runSingleManifest(t, allowedRunner, fmt.Sprintf("targets:\n  - name: verified-tls\n    url: https://example.com:%s/\n", port))
+	if allowedRes.Error != "" {
+		t.Errorf("allowedRes.Error = %q, want empty", allowedRes.Error)
+	}
+	if !allowedRes.Up {
+		t.Error("allowedRes.Up = false, want true")
+	}
+	if got := allowedLookups.Load(); got != 1 {
+		t.Errorf("allowedLookups = %d, want 1", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("requests after allowed probe = %d, want 1", got)
+	}
 
-		var blockedLookups atomic.Int32
-		blockedRunner := runner{
-			jitter:  zeroJitter,
-			rootCAs: tlsServerRootCAs(tlsServer),
-			lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
-				blockedLookups.Add(1)
-				assert.Equal(t, "example.com", host)
-				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
-			},
-		}
-		blockedRes := runManifest(t, blockedRunner, fmt.Sprintf("targets:\n  - name: blocked-tls\n    url: https://example.com:%s/\n    retries: 2\n", port))
-		assert.False(t, blockedRes.Up)
-		assert.Equal(t, errSSRFBlocked.Error(), blockedRes.Error)
-		assert.Equal(t, int32(1), blockedLookups.Load())
-		assert.Equal(t, int32(1), requests.Load())
-	})
+	var blockedLookups atomic.Int32
+	blockedRunner := runner{
+		jitter:  zeroJitter,
+		rootCAs: tlsServerRootCAs(tlsServer),
+		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			blockedLookups.Add(1)
+			if host != "example.com" {
+				t.Errorf("blocked lookupIP host = %q, want %q", host, "example.com")
+			}
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		},
+	}
+	blockedRes := runSingleManifest(t, blockedRunner, fmt.Sprintf("targets:\n  - name: blocked-tls\n    url: https://example.com:%s/\n    retries: 2\n", port))
+	if blockedRes.Up {
+		t.Error("blockedRes.Up = true, want false")
+	}
+	if got, want := blockedRes.Error, errSSRFBlocked.Error(); got != want {
+		t.Errorf("blockedRes.Error = %q, want %q", got, want)
+	}
+	if got := blockedLookups.Load(); got != 1 {
+		t.Errorf("blockedLookups = %d, want 1", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("requests after blocked probe = %d, want 1", got)
+	}
+}
 
-	t.Run("handles SSLSkipVerify for insecure client", func(t *testing.T) {
-		t.Parallel()
-		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer tlsServer.Close()
+func TestProbeTargetSSLSkipVerify(t *testing.T) {
+	t.Parallel()
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(tlsServer.Close)
 
-		result := executeManifest(t, fmt.Sprintf(`targets:
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     ssl_skip_verify: true
 `, tlsServer.URL))
 
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-		assert.GreaterOrEqual(t, result.SSLDaysLeft, 0)
-		assert.NotEmpty(t, result.SSLIssuer)
-		assert.NotEmpty(t, result.SSLSubject)
-	})
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if res.SSLDaysLeft < 0 {
+		t.Errorf("res.SSLDaysLeft = %d, want >= 0", res.SSLDaysLeft)
+	}
+	if res.SSLIssuer == "" {
+		t.Error("res.SSLIssuer = \"\", want non-empty")
+	}
+	if res.SSLSubject == "" {
+		t.Error("res.SSLSubject = \"\", want non-empty")
+	}
+}
 
-	t.Run("strips port from Host header for TLS SNI", func(t *testing.T) {
-		t.Parallel()
-		var gotHost, gotSNI string
-		tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotHost = r.Host
-			if r.TLS != nil {
-				gotSNI = r.TLS.ServerName
-			}
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer tlsServer.Close()
-
-		r := runner{
-			jitter:  zeroJitter,
-			rootCAs: tlsServerRootCAs(tlsServer),
+func TestProbeTargetStripsPortFromHostForSNI(t *testing.T) {
+	t.Parallel()
+	var gotHost, gotSNI string
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		if r.TLS != nil {
+			gotSNI = r.TLS.ServerName
 		}
-		result := runManifest(t, r, fmt.Sprintf(`targets:
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(tlsServer.Close)
+
+	r := runner{
+		jitter:  zeroJitter,
+		rootCAs: tlsServerRootCAs(tlsServer),
+	}
+	res := runSingleManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
       Host: example.com:8443
 `, tlsServer.URL))
 
-		assert.Empty(t, result.Error)
-		assert.True(t, result.Up)
-		assert.Equal(t, "example.com:8443", gotHost)
-		assert.Equal(t, "example.com", gotSNI)
-	})
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if want := "example.com:8443"; gotHost != want {
+		t.Errorf("r.Host = %q, want %q", gotHost, want)
+	}
+	if want := "example.com"; gotSNI != want {
+		t.Errorf("TLS ServerName = %q, want %q", gotSNI, want)
+	}
+}
 
-	t.Run("applies case-insensitive Host overrides for https TLS verification and plain http", func(t *testing.T) {
-		t.Parallel()
+func TestProbeTargetHTTPSHostOverrides(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		headerKey string
+		hostVal   string
+		wantSNI   string
+	}{
+		{
+			name:      "bare_hostname",
+			headerKey: "Host",
+			hostVal:   "example.com",
+			wantSNI:   "example.com",
+		},
+		{
+			name:      "lowercase_with_port",
+			headerKey: "host",
+			hostVal:   "example.com:8443",
+			wantSNI:   "example.com",
+		},
+		{
+			name:      "uppercase_ipv6_with_port",
+			headerKey: "HOST",
+			hostVal:   "[::1]:8443",
+			wantSNI:   "",
+		},
+		{
+			name:      "mixed_case_ipv6",
+			headerKey: "hOsT",
+			hostVal:   "[::1]",
+			wantSNI:   "",
+		},
+	}
 
-		httpsCases := []struct {
-			name      string
-			headerKey string
-			hostVal   string
-			wantSNI   string
-		}{
-			{
-				name:      "bare hostname",
-				headerKey: "Host",
-				hostVal:   "example.com",
-				wantSNI:   "example.com",
-			},
-			{
-				name:      "lowercase host with port",
-				headerKey: "host",
-				hostVal:   "example.com:8443",
-				wantSNI:   "example.com",
-			},
-			{
-				name:      "uppercase host with bracketed IPv6 and port",
-				headerKey: "HOST",
-				hostVal:   "[::1]:8443",
-				wantSNI:   "",
-			},
-			{
-				name:      "mixed-case host with bracketed IPv6",
-				headerKey: "hOsT",
-				hostVal:   "[::1]",
-				wantSNI:   "",
-			},
-		}
-
-		for _, tc := range httpsCases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				var gotHost, gotSNI string
-				tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					gotHost = r.Host
-					if r.TLS != nil {
-						gotSNI = r.TLS.ServerName
-					}
-					w.WriteHeader(http.StatusOK)
-				}))
-				defer tlsServer.Close()
-
-				r := runner{
-					jitter:  zeroJitter,
-					rootCAs: tlsServerRootCAs(tlsServer),
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gotHost, gotSNI string
+			tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHost = r.Host
+				if r.TLS != nil {
+					gotSNI = r.TLS.ServerName
 				}
-				result := runManifest(t, r, fmt.Sprintf(`targets:
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(tlsServer.Close)
+
+			r := runner{
+				jitter:  zeroJitter,
+				rootCAs: tlsServerRootCAs(tlsServer),
+			}
+			res := runSingleManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
       %s: %q
 `, tlsServer.URL, tc.headerKey, tc.hostVal))
 
-				assert.Empty(t, result.Error)
-				assert.True(t, result.Up)
-				assert.Equal(t, tc.hostVal, gotHost)
-				assert.Equal(t, tc.wantSNI, gotSNI)
-			})
-		}
-
-		t.Run("rejects mismatched https Host when TLS verification is active", func(t *testing.T) {
-			t.Parallel()
-			tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer tlsServer.Close()
-
-			r := runner{
-				jitter:  zeroJitter,
-				rootCAs: tlsServerRootCAs(tlsServer),
+			if res.Error != "" {
+				t.Errorf("res.Error = %q, want empty", res.Error)
 			}
-			result := runManifest(t, r, fmt.Sprintf(`targets:
+			if !res.Up {
+				t.Error("res.Up = false, want true")
+			}
+			if gotHost != tc.hostVal {
+				t.Errorf("r.Host = %q, want %q", gotHost, tc.hostVal)
+			}
+			if gotSNI != tc.wantSNI {
+				t.Errorf("TLS ServerName = %q, want %q", gotSNI, tc.wantSNI)
+			}
+		})
+	}
+}
+
+func TestProbeTargetRejectsMismatchedHTTPSHost(t *testing.T) {
+	t.Parallel()
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(tlsServer.Close)
+
+	r := runner{
+		jitter:  zeroJitter,
+		rootCAs: tlsServerRootCAs(tlsServer),
+	}
+	res := runSingleManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
       host: wrong.invalid
 `, tlsServer.URL))
 
-			assert.False(t, result.Up)
-			assert.Contains(t, result.Error, "certificate is valid for")
-		})
+	if res.Up {
+		t.Error("res.Up = true, want false")
+	}
+	if want := "certificate is valid for"; !strings.Contains(res.Error, want) {
+		t.Errorf("res.Error = %q, want substring %q", res.Error, want)
+	}
+}
 
-		t.Run("sets r.Host on plain http targets with case-insensitive Host header", func(t *testing.T) {
-			t.Parallel()
-			var gotHost string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotHost = r.Host
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer server.Close()
+func TestProbeTargetPlainHTTPHostOverride(t *testing.T) {
+	t.Parallel()
+	var gotHost string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-			result := executeManifest(t, fmt.Sprintf(`targets:
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     headers:
       host: virtual.example.com:8080
 `, server.URL))
 
-			assert.Empty(t, result.Error)
-			assert.True(t, result.Up)
-			assert.Equal(t, "virtual.example.com:8080", gotHost)
-		})
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if want := "virtual.example.com:8080"; gotHost != want {
+		t.Errorf("r.Host = %q, want %q", gotHost, want)
+	}
+}
+
+type recordedTLSRequests struct {
+	mu    sync.Mutex
+	addrs []string
+	hosts []string
+	snis  []string
+}
+
+func (rec *recordedTLSRequests) record(r *http.Request) {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	rec.addrs = append(rec.addrs, r.RemoteAddr)
+	rec.hosts = append(rec.hosts, r.Host)
+	if r.TLS != nil {
+		rec.snis = append(rec.snis, r.TLS.ServerName)
+	}
+}
+
+func newConnCountingTLSServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var newConns atomic.Int32
+	tlsServer := httptest.NewUnstartedServer(handler)
+	tlsServer.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	tlsServer.StartTLS()
+	t.Cleanup(tlsServer.Close)
+	return tlsServer, &newConns
+}
+
+func TestProbeTargetRetriesReusePooledTLSConnection(t *testing.T) {
+	t.Parallel()
+	var (
+		requests atomic.Int32
+		rec      recordedTLSRequests
+	)
+	tlsServer, newConns := newConnCountingTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		attempt := requests.Add(1)
+		rec.record(r)
+		if attempt == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
 	})
 
-	t.Run("reuses pooled TLS connection across retries and targets sharing an https Host header", func(t *testing.T) {
-		t.Parallel()
-
-		t.Run("retries reuse one TLS connection", func(t *testing.T) {
-			t.Parallel()
-			var (
-				newConns atomic.Int32
-				requests atomic.Int32
-				mu       sync.Mutex
-				addrs    []string
-				gotHosts []string
-				gotSNIs  []string
-			)
-			tlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				attempt := requests.Add(1)
-				mu.Lock()
-				addrs = append(addrs, r.RemoteAddr)
-				gotHosts = append(gotHosts, r.Host)
-				if r.TLS != nil {
-					gotSNIs = append(gotSNIs, r.TLS.ServerName)
-				}
-				mu.Unlock()
-				if attempt == 1 {
-					w.WriteHeader(http.StatusInternalServerError)
-					return
-				}
-				w.WriteHeader(http.StatusOK)
-			}))
-			tlsServer.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-				if state == http.StateNew {
-					newConns.Add(1)
-				}
-			}
-			tlsServer.StartTLS()
-			defer tlsServer.Close()
-
-			r := runner{
-				jitter:  zeroJitter,
-				rootCAs: tlsServerRootCAs(tlsServer),
-			}
-			result := runManifest(t, r, fmt.Sprintf(`targets:
+	r := runner{
+		jitter:  zeroJitter,
+		rootCAs: tlsServerRootCAs(tlsServer),
+	}
+	res := runSingleManifest(t, r, fmt.Sprintf(`targets:
   - name: test
     url: %s
     retries: 1
@@ -986,51 +1278,50 @@ func TestProbeTarget(t *testing.T) {
       - status == 200
 `, tlsServer.URL))
 
-			assert.Empty(t, result.Error)
-			assert.True(t, result.Up)
-			assert.Equal(t, int32(2), requests.Load())
-			assert.Equal(t, int32(1), newConns.Load())
-			require.Len(t, addrs, 2)
-			assert.Equal(t, addrs[0], addrs[1])
-			assert.Equal(t, []string{"example.com:8443", "example.com:8443"}, gotHosts)
-			assert.Equal(t, []string{"example.com", "example.com"}, gotSNIs)
-		})
+	if res.Error != "" {
+		t.Errorf("res.Error = %q, want empty", res.Error)
+	}
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("requests = %d, want 2", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Errorf("new TLS connections = %d, want 1", got)
+	}
+	if len(rec.addrs) != 2 {
+		t.Fatalf("len(rec.addrs) = %d, want 2", len(rec.addrs))
+	}
+	if rec.addrs[0] != rec.addrs[1] {
+		t.Errorf("remote addresses = %v, want identical pooled connection", rec.addrs)
+	}
+	if diff := cmp.Diff([]string{"example.com:8443", "example.com:8443"}, rec.hosts); diff != "" {
+		t.Errorf("recorded Host headers mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"example.com", "example.com"}, rec.snis); diff != "" {
+		t.Errorf("recorded SNI values mismatch (-want +got):\n%s", diff)
+	}
+}
 
-		t.Run("multiple targets sharing an https Host header reuse one TLS connection", func(t *testing.T) {
-			t.Parallel()
-			var (
-				newConns atomic.Int32
-				requests atomic.Int32
-				mu       sync.Mutex
-				addrs    []string
-				gotHosts []string
-				gotSNIs  []string
-			)
-			tlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				mu.Lock()
-				addrs = append(addrs, r.RemoteAddr)
-				gotHosts = append(gotHosts, r.Host)
-				if r.TLS != nil {
-					gotSNIs = append(gotSNIs, r.TLS.ServerName)
-				}
-				mu.Unlock()
-				w.WriteHeader(http.StatusOK)
-			}))
-			tlsServer.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-				if state == http.StateNew {
-					newConns.Add(1)
-				}
-			}
-			tlsServer.StartTLS()
-			defer tlsServer.Close()
+func TestProbeTargetTargetsSharingHostReusePooledTLSConnection(t *testing.T) {
+	t.Parallel()
+	var (
+		requests atomic.Int32
+		rec      recordedTLSRequests
+	)
+	tlsServer, newConns := newConnCountingTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		rec.record(r)
+		w.WriteHeader(http.StatusOK)
+	})
 
-			r := runner{
-				jitter:         zeroJitter,
-				maxConcurrency: 1,
-				rootCAs:        tlsServerRootCAs(tlsServer),
-			}
-			plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
+	r := runner{
+		jitter:         zeroJitter,
+		maxConcurrency: 1,
+		rootCAs:        tlsServerRootCAs(tlsServer),
+	}
+	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: first
     url: %s
     headers:
@@ -1040,54 +1331,52 @@ func TestProbeTarget(t *testing.T) {
     headers:
       HOST: example.com:8443
 `, tlsServer.URL, tlsServer.URL)))
-			require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
-			summary := r.execute(context.Background(), plan, nil)
-			assert.Equal(t, 2, summary.Passed)
-			assert.Equal(t, 0, summary.Failed)
-			assert.Equal(t, int32(2), requests.Load())
-			assert.Equal(t, int32(1), newConns.Load())
-			require.Len(t, addrs, 2)
-			assert.Equal(t, addrs[0], addrs[1])
-			assert.Equal(t, []string{"example.com", "example.com:8443"}, gotHosts)
-			assert.Equal(t, []string{"example.com", "example.com"}, gotSNIs)
-		})
+	summary := r.execute(t.Context(), plan, nil)
+	if summary.Passed != 2 || summary.Failed != 0 {
+		t.Errorf("summary (Passed, Failed) = (%d, %d), want (2, 0)", summary.Passed, summary.Failed)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Errorf("requests = %d, want 2", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Errorf("new TLS connections = %d, want 1", got)
+	}
+	if len(rec.addrs) != 2 {
+		t.Fatalf("len(rec.addrs) = %d, want 2", len(rec.addrs))
+	}
+	if rec.addrs[0] != rec.addrs[1] {
+		t.Errorf("remote addresses = %v, want identical pooled connection", rec.addrs)
+	}
+	if diff := cmp.Diff([]string{"example.com", "example.com:8443"}, rec.hosts); diff != "" {
+		t.Errorf("recorded Host headers mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"example.com", "example.com"}, rec.snis); diff != "" {
+		t.Errorf("recorded SNI values mismatch (-want +got):\n%s", diff)
+	}
+}
 
-		t.Run("IP-literal https Host overrides share TLS connection with no-Host target", func(t *testing.T) {
-			t.Parallel()
-			var (
-				newConns atomic.Int32
-				requests atomic.Int32
-				mu       sync.Mutex
-				addrs    []string
-				gotHosts []string
-				gotSNIs  []string
-			)
-			tlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests.Add(1)
-				mu.Lock()
-				addrs = append(addrs, r.RemoteAddr)
-				gotHosts = append(gotHosts, r.Host)
-				if r.TLS != nil {
-					gotSNIs = append(gotSNIs, r.TLS.ServerName)
-				}
-				mu.Unlock()
-				w.WriteHeader(http.StatusOK)
-			}))
-			tlsServer.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-				if state == http.StateNew {
-					newConns.Add(1)
-				}
-			}
-			tlsServer.StartTLS()
-			defer tlsServer.Close()
+func TestProbeTargetIPLiteralHostOverridesShareTLSConnection(t *testing.T) {
+	t.Parallel()
+	var (
+		requests atomic.Int32
+		rec      recordedTLSRequests
+	)
+	tlsServer, newConns := newConnCountingTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		rec.record(r)
+		w.WriteHeader(http.StatusOK)
+	})
 
-			r := runner{
-				jitter:         zeroJitter,
-				maxConcurrency: 1,
-				rootCAs:        tlsServerRootCAs(tlsServer),
-			}
-			plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
+	r := runner{
+		jitter:         zeroJitter,
+		maxConcurrency: 1,
+		rootCAs:        tlsServerRootCAs(tlsServer),
+	}
+	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: default-host
     url: %s
   - name: ipv4-host
@@ -1099,195 +1388,244 @@ func TestProbeTarget(t *testing.T) {
     headers:
       HOST: "[::1]:8443"
 `, tlsServer.URL, tlsServer.URL, tlsServer.URL)))
-			require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
-			summary := r.execute(context.Background(), plan, nil)
-			assert.Equal(t, 3, summary.Passed)
-			assert.Equal(t, 0, summary.Failed)
-			assert.Equal(t, int32(3), requests.Load())
-			assert.Equal(t, int32(1), newConns.Load())
-			require.Len(t, addrs, 3)
-			assert.Equal(t, addrs[0], addrs[1])
-			assert.Equal(t, addrs[0], addrs[2])
-			assert.Equal(t, []string{"", "", ""}, gotSNIs)
-			assert.Equal(t, "127.0.0.1:8443", gotHosts[1])
-			assert.Equal(t, "[::1]:8443", gotHosts[2])
-		})
-	})
+	summary := r.execute(t.Context(), plan, nil)
+	if summary.Passed != 3 || summary.Failed != 0 {
+		t.Errorf("summary (Passed, Failed) = (%d, %d), want (3, 0)", summary.Passed, summary.Failed)
+	}
+	if got := requests.Load(); got != 3 {
+		t.Errorf("requests = %d, want 3", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Errorf("new TLS connections = %d, want 1", got)
+	}
+	if len(rec.addrs) != 3 {
+		t.Fatalf("len(rec.addrs) = %d, want 3", len(rec.addrs))
+	}
+	if rec.addrs[0] != rec.addrs[1] || rec.addrs[0] != rec.addrs[2] {
+		t.Errorf("remote addresses = %v, want identical pooled connection", rec.addrs)
+	}
+	if diff := cmp.Diff([]string{"", "", ""}, rec.snis); diff != "" {
+		t.Errorf("recorded SNI values mismatch (-want +got):\n%s", diff)
+	}
+	if got, want := rec.hosts[1], "127.0.0.1:8443"; got != want {
+		t.Errorf("rec.hosts[1] = %q, want %q", got, want)
+	}
+	if got, want := rec.hosts[2], "[::1]:8443"; got != want {
+		t.Errorf("rec.hosts[2] = %q, want %q", got, want)
+	}
+}
 
-	t.Run("retries until success", func(t *testing.T) {
-		t.Parallel()
-		var attempts atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if attempts.Add(1) == 1 {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+func TestProbeTargetRetriesUntilSuccess(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-		result := executeManifest(t, fmt.Sprintf(`targets:
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     retries: 1
     assertions:
       - status == 200
 `, server.URL))
-		assert.True(t, result.Up)
-		assert.Equal(t, int32(2), attempts.Load())
-	})
+	if !res.Up {
+		t.Error("res.Up = false, want true")
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("attempts = %d, want 2", got)
+	}
+}
 
-	t.Run("returns failure after exhausting retries", func(t *testing.T) {
-		t.Parallel()
-		var attempts atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			attempts.Add(1)
-			w.WriteHeader(http.StatusInternalServerError)
-		}))
-		defer server.Close()
+func TestProbeTargetReturnsFailureAfterExhaustingRetries(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
 
-		result := executeManifest(t, fmt.Sprintf(`targets:
+	res := executeSingleManifest(t, fmt.Sprintf(`targets:
   - name: test
     url: %s
     retries: 2
     assertions:
       - status == 200
 `, server.URL))
-		assert.False(t, result.Up)
-		assert.Equal(t, "status == 200", result.FailedAssertion)
-		assert.Equal(t, int32(3), attempts.Load())
-	})
+	if res.Up {
+		t.Error("res.Up = true, want false")
+	}
+	if got, want := res.FailedAssertion, "status == 200"; got != want {
+		t.Errorf("res.FailedAssertion = %q, want %q", got, want)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Errorf("attempts = %d, want 3", got)
+	}
 }
 
-func TestRunnerConcurrencyAndCancellation(t *testing.T) {
+func TestRunnerBoundsMaxConcurrency(t *testing.T) {
 	t.Parallel()
+	var inFlight, maxInFlight atomic.Int32
+	entered := make(chan struct{}, 6)
+	release := make(chan struct{})
 
-	t.Run("bounds concurrent probes to maxConcurrency", func(t *testing.T) {
-		t.Parallel()
-		var inFlight, maxInFlight atomic.Int32
-		entered := make(chan struct{}, 6)
-		release := make(chan struct{})
-
-		r := runner{
-			jitter:         zeroJitter,
-			maxConcurrency: 2,
-			roundTrip: func(req *http.Request) (*http.Response, error) {
-				cur := inFlight.Add(1)
-				for {
-					prev := maxInFlight.Load()
-					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-						break
-					}
+	r := runner{
+		jitter:         zeroJitter,
+		maxConcurrency: 2,
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
 				}
-				entered <- struct{}{}
-				<-release
-				inFlight.Add(-1)
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader("")),
-				}, nil
-			},
-		}
+			}
+			entered <- struct{}{}
+			<-release
+			inFlight.Add(-1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		},
+	}
 
-		var b strings.Builder
-		b.WriteString("targets:\n")
-		for i := range 6 {
-			fmt.Fprintf(&b, "  - name: t-%d\n    url: http://example.com\n", i)
-		}
-		plan, err := Prepare(writeManifestFile(t, b.String()))
-		require.NoError(t, err)
+	var b strings.Builder
+	b.WriteString("targets:\n")
+	for i := range 6 {
+		fmt.Fprintf(&b, "  - name: t-%d\n    url: http://example.com\n", i)
+	}
+	plan, err := Prepare(writeManifestFile(t, b.String()))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
-		done := make(chan Summary, 1)
-		go func() {
-			done <- r.execute(context.Background(), plan, nil)
-		}()
+	done := make(chan Summary, 1)
+	go func() {
+		done <- r.execute(t.Context(), plan, nil)
+	}()
 
-		<-entered
-		<-entered
-		assert.Equal(t, int32(2), inFlight.Load())
-		close(release)
+	<-entered
+	<-entered
+	if got := inFlight.Load(); got != 2 {
+		t.Errorf("inFlight while blocked = %d, want 2", got)
+	}
+	close(release)
 
-		summary := <-done
-		assert.Equal(t, 6, summary.Passed)
-		assert.Equal(t, int32(2), maxInFlight.Load())
-	})
+	summary := <-done
+	if summary.Passed != 6 {
+		t.Errorf("summary.Passed = %d, want 6", summary.Passed)
+	}
+	if got := maxInFlight.Load(); got != 2 {
+		t.Errorf("maxInFlight = %d, want 2", got)
+	}
+}
 
-	t.Run("cancels during jitter without sending requests", func(t *testing.T) {
-		t.Parallel()
-		var requests atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requests.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+func TestRunnerCancelsDuringJitter(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
-		r := runner{
-			jitter: func() time.Duration { return 10 * time.Second },
-		}
+	r := runner{
+		jitter: func() time.Duration { return 10 * time.Second },
+	}
 
-		plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
+	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: a
     url: %s
   - name: b
     url: %s
     disabled: true
 `, server.URL, server.URL)))
-		require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
-		summary := r.execute(ctx, plan, nil)
-		assert.Equal(t, int32(0), requests.Load())
-		assert.Equal(t, 2, summary.Total)
-		assert.Equal(t, 0, summary.Passed)
-		assert.Equal(t, 1, summary.Failed)
-		assert.Equal(t, 1, summary.Skipped)
-		require.Len(t, summary.Results, 1)
-		assert.Contains(t, summary.Results[0].Error, "context canceled")
-		assert.Equal(t, http.MethodGet, summary.Results[0].Method)
-	})
+	summary := r.execute(ctx, plan, nil)
+	if got := requests.Load(); got != 0 {
+		t.Errorf("requests = %d, want 0", got)
+	}
+	if summary.Total != 2 || summary.Passed != 0 || summary.Failed != 1 || summary.Skipped != 1 {
+		t.Errorf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (2, 0, 1, 1)",
+			summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+	}
+	if len(summary.Results) != 1 {
+		t.Fatalf("len(summary.Results) = %d, want 1", len(summary.Results))
+	}
+	if !strings.Contains(summary.Results[0].Error, "context canceled") {
+		t.Errorf("Results[0].Error = %q, want substring %q", summary.Results[0].Error, "context canceled")
+	}
+	if got, want := summary.Results[0].Method, http.MethodGet; got != want {
+		t.Errorf("Results[0].Method = %q, want %q", got, want)
+	}
+}
 
-	t.Run("uses injected clock for timestamps and durations", func(t *testing.T) {
-		t.Parallel()
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer server.Close()
+func TestRunnerUsesInjectedClock(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
 
-		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-		var ticks atomic.Int64
-		r := runner{
-			jitter: zeroJitter,
-			now: func() time.Time {
-				return base.Add(time.Duration(ticks.Add(1)) * 10 * time.Millisecond)
-			},
-		}
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var ticks atomic.Int64
+	r := runner{
+		jitter: zeroJitter,
+		now: func() time.Time {
+			return base.Add(time.Duration(ticks.Add(1)) * 10 * time.Millisecond)
+		},
+	}
 
-		plan, err := Prepare(writeManifestFile(t, fmt.Sprintf("targets:\n  - name: a\n    url: %s\n", server.URL)))
-		require.NoError(t, err)
+	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf("targets:\n  - name: a\n    url: %s\n", server.URL)))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
-		summary := r.execute(context.Background(), plan, nil)
-		require.Len(t, summary.Results, 1)
-		assert.Equal(t, 2026, summary.Results[0].Timestamp.Year())
-		assert.Greater(t, summary.Results[0].LatencyMS, int64(0))
-		assert.Greater(t, summary.Duration, time.Duration(0))
-	})
+	summary := r.execute(t.Context(), plan, nil)
+	if len(summary.Results) != 1 {
+		t.Fatalf("len(summary.Results) = %d, want 1", len(summary.Results))
+	}
+	if got := summary.Results[0].Timestamp.Year(); got != 2026 {
+		t.Errorf("Results[0].Timestamp.Year() = %d, want 2026", got)
+	}
+	if summary.Results[0].LatencyMS <= 0 {
+		t.Errorf("Results[0].LatencyMS = %d, want > 0", summary.Results[0].LatencyMS)
+	}
+	if summary.Duration <= 0 {
+		t.Errorf("summary.Duration = %v, want > 0", summary.Duration)
+	}
+}
 
-	t.Run("stamps skipped targets in manifest order using injected clock when all targets are disabled", func(t *testing.T) {
-		t.Parallel()
-		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-		var ticks atomic.Int64
-		r := runner{
-			jitter: zeroJitter,
-			now: func() time.Time {
-				return base.Add(time.Duration(ticks.Add(1)) * 10 * time.Millisecond)
-			},
-		}
+func TestRunnerStampsSkippedTargetsWithInjectedClock(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var ticks atomic.Int64
+	r := runner{
+		jitter: zeroJitter,
+		now: func() time.Time {
+			return base.Add(time.Duration(ticks.Add(1)) * 10 * time.Millisecond)
+		},
+	}
 
-		plan, err := Prepare(writeManifestFile(t, `targets:
+	plan, err := Prepare(writeManifestFile(t, `targets:
   - name: first-skip
     url: http://example.com/first
     method: POST
@@ -1298,28 +1636,40 @@ func TestRunnerConcurrencyAndCancellation(t *testing.T) {
     url: http://example.com/second
     disabled: true
 `))
-		require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
-		var published int
-		summary := r.execute(context.Background(), plan, func(Result) {
-			published++
-		})
-		assert.Equal(t, 0, published)
-		assert.Equal(t, 2, summary.Total)
-		assert.Equal(t, 0, summary.Passed)
-		assert.Equal(t, 0, summary.Failed)
-		assert.Equal(t, 2, summary.Skipped)
-		assert.Empty(t, summary.Results)
-		require.Len(t, summary.SkippedResults, 2)
-		assert.Equal(t, "first-skip", summary.SkippedResults[0].Name)
-		assert.Equal(t, http.MethodPost, summary.SkippedResults[0].Method)
-		assert.Equal(t, map[string]string{"env": "prod"}, summary.SkippedResults[0].Tags)
-		assert.Equal(t, base.Add(20*time.Millisecond), summary.SkippedResults[0].Timestamp)
-		assert.Equal(t, "second-skip", summary.SkippedResults[1].Name)
-		assert.Equal(t, http.MethodGet, summary.SkippedResults[1].Method)
-		assert.Equal(t, base.Add(30*time.Millisecond), summary.SkippedResults[1].Timestamp)
-		assert.Equal(t, 30*time.Millisecond, summary.Duration)
+	var published int
+	summary := r.execute(t.Context(), plan, func(Result) {
+		published++
 	})
+	if published != 0 {
+		t.Errorf("published = %d, want 0", published)
+	}
+	want := Summary{
+		Total:    2,
+		Skipped:  2,
+		Duration: 30 * time.Millisecond,
+		SkippedResults: []Result{
+			{
+				Name:      "first-skip",
+				URL:       "http://example.com/first",
+				Method:    http.MethodPost,
+				Timestamp: base.Add(20 * time.Millisecond),
+				Tags:      map[string]string{"env": "prod"},
+			},
+			{
+				Name:      "second-skip",
+				URL:       "http://example.com/second",
+				Method:    http.MethodGet,
+				Timestamp: base.Add(30 * time.Millisecond),
+			},
+		},
+	}
+	if diff := cmp.Diff(want, summary); diff != "" {
+		t.Errorf("summary mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestExecuteSummary(t *testing.T) {
@@ -1327,7 +1677,7 @@ func TestExecuteSummary(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
   - name: pass
@@ -1342,22 +1692,34 @@ func TestExecuteSummary(t *testing.T) {
     url: %s
     disabled: true
 `, server.URL, server.URL, server.URL)))
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
 	var published []string
-	summary := Execute(context.Background(), plan, func(res Result) {
+	summary := Execute(t.Context(), plan, func(res Result) {
 		published = append(published, res.Name)
 	}, nil, WithoutStagger())
 
-	assert.Equal(t, 3, summary.Total)
-	assert.Equal(t, 1, summary.Passed)
-	assert.Equal(t, 1, summary.Failed)
-	assert.Equal(t, 1, summary.Skipped)
-	assert.Len(t, summary.Results, 2)
-	require.Len(t, summary.SkippedResults, 1)
-	assert.Equal(t, http.MethodGet, summary.SkippedResults[0].Method)
-	assert.ElementsMatch(t, []string{"pass", "fail"}, published)
-	assert.GreaterOrEqual(t, summary.Duration, time.Duration(0))
+	if summary.Total != 3 || summary.Passed != 1 || summary.Failed != 1 || summary.Skipped != 1 {
+		t.Errorf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (3, 1, 1, 1)",
+			summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+	}
+	if len(summary.Results) != 2 {
+		t.Errorf("len(summary.Results) = %d, want 2", len(summary.Results))
+	}
+	if len(summary.SkippedResults) != 1 {
+		t.Fatalf("len(summary.SkippedResults) = %d, want 1", len(summary.SkippedResults))
+	}
+	if got, want := summary.SkippedResults[0].Method, http.MethodGet; got != want {
+		t.Errorf("SkippedResults[0].Method = %q, want %q", got, want)
+	}
+	if diff := cmp.Diff([]string{"pass", "fail"}, published, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("published target names mismatch (-want +got):\n%s", diff)
+	}
+	if summary.Duration < 0 {
+		t.Errorf("summary.Duration = %v, want >= 0", summary.Duration)
+	}
 }
 
 func TestExecuteWithoutStagger(t *testing.T) {
@@ -1365,10 +1727,12 @@ func TestExecuteWithoutStagger(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf("targets:\n  - name: a\n    url: %s\n", server.URL)))
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
 	var staggerCalled atomic.Bool
 	withSlowStagger := Option(func(r *runner) {
@@ -1378,24 +1742,35 @@ func TestExecuteWithoutStagger(t *testing.T) {
 		}
 	})
 
-	summary := Execute(context.Background(), plan, nil, withSlowStagger, WithoutStagger())
-	assert.False(t, staggerCalled.Load(), "WithoutStagger should override the pre-probe stagger function")
-	assert.Equal(t, 1, summary.Passed)
+	summary := Execute(t.Context(), plan, nil, withSlowStagger, WithoutStagger())
+	if staggerCalled.Load() {
+		t.Error("staggerCalled = true, want false (WithoutStagger must override earlier stagger option)")
+	}
+	if summary.Passed != 1 {
+		t.Errorf("summary.Passed = %d, want 1", summary.Passed)
+	}
 }
 
 func TestExecuteRespectsCanceledContext(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	plan, err := Prepare(writeManifestFile(t, "targets:\n  - name: a\n    url: http://example.com\n"))
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
 
 	summary := Execute(ctx, plan, nil)
-	assert.Equal(t, 1, summary.Total)
-	assert.Equal(t, 1, summary.Failed)
-	require.Len(t, summary.Results, 1)
-	assert.Contains(t, summary.Results[0].Error, "context canceled")
+	if summary.Total != 1 || summary.Failed != 1 {
+		t.Errorf("summary (Total, Failed) = (%d, %d), want (1, 1)", summary.Total, summary.Failed)
+	}
+	if len(summary.Results) != 1 {
+		t.Fatalf("len(summary.Results) = %d, want 1", len(summary.Results))
+	}
+	if !strings.Contains(summary.Results[0].Error, "context canceled") {
+		t.Errorf("Results[0].Error = %q, want substring %q", summary.Results[0].Error, "context canceled")
+	}
 }
 
 type failingReadCloser struct {
@@ -1403,4 +1778,4 @@ type failingReadCloser struct {
 }
 
 func (f failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
-func (f failingReadCloser) Close() error             { return nil }
+func (failingReadCloser) Close() error               { return nil }

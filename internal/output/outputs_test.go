@@ -13,350 +13,505 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/lnrdll/prober/internal/prober"
 	"github.com/spf13/pflag"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func bindTestFlags(t *testing.T, args ...string) *Flags {
 	t.Helper()
 	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	flags := BindFlags(fs)
-	require.NoError(t, fs.Parse(args))
+	if err := fs.Parse(args); err != nil {
+		t.Fatalf("Setup: parse flags %v: %v", args, err)
+	}
 	return flags
 }
 
-func TestBindFlags(t *testing.T) {
+func TestBindFlagsMetadata(t *testing.T) {
 	t.Parallel()
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	BindFlags(fs)
 
-	t.Run("registers output selection and configurable setting flags with expected metadata", func(t *testing.T) {
-		t.Parallel()
-		fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
-		BindFlags(fs)
+	type flagMeta struct {
+		Shorthand string
+		DefValue  string
+		Usage     string
+	}
 
-		outputFlag := fs.Lookup("output")
-		require.NotNil(t, outputFlag)
-		assert.Equal(t, "o", outputFlag.Shorthand)
-		assert.Equal(t, "Enable an output backend (repeatable): summary, junit, stdout, file, statsd-datadog, statsd-gcp", outputFlag.Usage)
+	want := map[string]flagMeta{
+		"output": {
+			Shorthand: "o",
+			DefValue:  "[]",
+			Usage:     "Enable an output backend (repeatable): summary, junit, stdout, file, statsd-datadog, statsd-gcp",
+		},
+		"junit": {
+			DefValue: "prober.xml",
+			Usage:    "Write a JUnit XML report to a file",
+		},
+		"file": {
+			DefValue: "prober.log",
+			Usage:    "Append structured JSON log lines to a file",
+		},
+		"statsd-datadog": {
+			DefValue: "127.0.0.1:8125",
+			Usage:    "UDP network address location pointing to local Datadog daemon",
+		},
+		"statsd-gcp": {
+			DefValue: "127.0.0.1:8125",
+			Usage:    "UDP network address location pointing to local GCP Ops Agent",
+		},
+	}
 
-		expected := []struct {
-			name        string
-			defValue    string
-			description string
-		}{
-			{
-				name:        "junit",
-				defValue:    "prober.xml",
-				description: "Write a JUnit XML report to a file",
-			},
-			{
-				name:        "file",
-				defValue:    "prober.log",
-				description: "Append structured JSON log lines to a file",
-			},
-			{
-				name:        "statsd-datadog",
-				defValue:    "127.0.0.1:8125",
-				description: "UDP network address location pointing to local Datadog daemon",
-			},
-			{
-				name:        "statsd-gcp",
-				defValue:    "127.0.0.1:8125",
-				description: "UDP network address location pointing to local GCP Ops Agent",
-			},
+	got := make(map[string]flagMeta, len(want))
+	for name := range want {
+		flag := fs.Lookup(name)
+		if flag == nil {
+			t.Errorf("fs.Lookup(%q) = nil, want flag", name)
+			continue
 		}
-		for _, tc := range expected {
-			flag := fs.Lookup(tc.name)
-			require.NotNil(t, flag, "missing flag --%s", tc.name)
-			assert.Equal(t, tc.defValue, flag.DefValue)
-			assert.Equal(t, tc.description, flag.Usage)
+		got[name] = flagMeta{
+			Shorthand: flag.Shorthand,
+			DefValue:  flag.DefValue,
+			Usage:     flag.Usage,
 		}
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("BindFlags metadata mismatch (-want +got):\n%s", diff)
+	}
 
-		assert.Nil(t, fs.Lookup("summary"))
-		assert.Nil(t, fs.Lookup("stdout"))
-	})
+	for _, absent := range []string{"summary", "stdout"} {
+		if flag := fs.Lookup(absent); flag != nil {
+			t.Errorf("fs.Lookup(%q) = %+v, want nil", absent, flag)
+		}
+	}
+}
 
-	t.Run("isolates bound flag values across flag sets", func(t *testing.T) {
-		t.Parallel()
-		fs1 := pflag.NewFlagSet("first", pflag.ContinueOnError)
-		BindFlags(fs1)
-		require.NoError(t, fs1.Parse([]string{"-o", "file", "--file", "first.log"}))
+func TestBindFlagsIsolation(t *testing.T) {
+	t.Parallel()
+	fs1 := pflag.NewFlagSet("first", pflag.ContinueOnError)
+	BindFlags(fs1)
+	if err := fs1.Parse([]string{"-o", "file", "--file", "first.log"}); err != nil {
+		t.Fatalf("Setup: fs1.Parse: %v", err)
+	}
 
-		fs2 := pflag.NewFlagSet("second", pflag.ContinueOnError)
-		BindFlags(fs2)
-		require.NoError(t, fs2.Parse(nil))
+	fs2 := pflag.NewFlagSet("second", pflag.ContinueOnError)
+	BindFlags(fs2)
+	if err := fs2.Parse(nil); err != nil {
+		t.Fatalf("Setup: fs2.Parse: %v", err)
+	}
 
-		assert.True(t, fs1.Changed("file"))
-		assert.Equal(t, "first.log", fs1.Lookup("file").Value.String())
-		assert.False(t, fs2.Changed("file"))
-		assert.Equal(t, "prober.log", fs2.Lookup("file").Value.String())
-	})
+	if !fs1.Changed("file") {
+		t.Error("fs1.Changed(\"file\") = false, want true")
+	}
+	if got, want := fs1.Lookup("file").Value.String(), "first.log"; got != want {
+		t.Errorf("fs1 --file value = %q, want %q", got, want)
+	}
+	if fs2.Changed("file") {
+		t.Error("fs2.Changed(\"file\") = true, want false")
+	}
+	if got, want := fs2.Lookup("file").Value.String(), "prober.log"; got != want {
+		t.Errorf("fs2 --file value = %q, want %q", got, want)
+	}
 }
 
 func TestOpenUsesStdoutWhenNothingIsSelected(t *testing.T) {
 	t.Parallel()
+	buf := new(bytes.Buffer)
+	outputs, err := bindTestFlags(t).Open(buf)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-	t.Run("writes stdout json when no output flag is set", func(t *testing.T) {
-		t.Parallel()
-		var buf bytes.Buffer
-		outputs, err := bindTestFlags(t).Open(&buf)
-		require.NoError(t, err)
+	outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200})
+	if err := outputs.Finish(prober.Summary{Total: 1, Passed: 1}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-		outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200})
-		require.NoError(t, outputs.Finish(prober.Summary{Total: 1, Passed: 1}))
-
-		var line map[string]any
-		require.NoError(t, json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &line))
-		assert.Equal(t, "http://example.com", line["url"])
-		assert.Equal(t, "Uptime check passed", line["msg"])
-		assert.NotContains(t, buf.String(), "Summary:")
-	})
-
-	t.Run("defaults nil writer to os.Stdout", func(t *testing.T) {
-		t.Parallel()
-		var gotWriter io.Writer
-		builders := map[string]constructorFunc{
-			outputStdout: func(w io.Writer, _ string) (publisher, error) {
-				gotWriter = w
-				return &fakeAdapter{}, nil
-			},
-		}
-
-		outputs, err := bindTestFlags(t).openWith(nil, builders)
-		require.NoError(t, err)
-		require.NoError(t, outputs.Finish(prober.Summary{}))
-		assert.Equal(t, os.Stdout, gotWriter)
-	})
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &line); err != nil {
+		t.Fatalf("json.Unmarshal(%q) returned unexpected error: %v", buf.String(), err)
+	}
+	if got, want := line["url"], "http://example.com"; got != want {
+		t.Errorf("stdout JSON url = %v, want %q", got, want)
+	}
+	if got, want := line["msg"], "Uptime check passed"; got != want {
+		t.Errorf("stdout JSON msg = %v, want %q", got, want)
+	}
+	if strings.Contains(buf.String(), "Summary:") {
+		t.Errorf("stdout output = %q, want no Summary line", buf.String())
+	}
 }
 
-func TestOpenDeduplicatesSelections(t *testing.T) {
+func TestOpenDefaultsNilWriterToStdout(t *testing.T) {
 	t.Parallel()
+	var gotWriter io.Writer
+	builders := map[string]constructorFunc{
+		outputStdout: func(w io.Writer, _ string) (publisher, error) {
+			gotWriter = w
+			return &fakeAdapter{}, nil
+		},
+	}
 
-	t.Run("deduplicates single output with surrounding whitespace", func(t *testing.T) {
-		t.Parallel()
-		var buf bytes.Buffer
-		outputs, err := bindTestFlags(t, "-o", "stdout", "-o", " stdout ").Open(&buf)
-		require.NoError(t, err)
+	outputs, err := bindTestFlags(t).openWith(nil, builders)
+	if err != nil {
+		t.Fatalf("openWith(nil) returned unexpected error: %v", err)
+	}
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
+	if gotWriter != os.Stdout {
+		t.Errorf("openWith(nil) writer = %v, want os.Stdout", gotWriter)
+	}
+}
 
-		outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200})
-		require.NoError(t, outputs.Finish(prober.Summary{}))
+func TestOpenDeduplicatesSingleSelection(t *testing.T) {
+	t.Parallel()
+	buf := new(bytes.Buffer)
+	outputs, err := bindTestFlags(t, "-o", "stdout", "-o", " stdout ").Open(buf)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-		assert.Len(t, bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")), 1)
-	})
+	outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200})
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	t.Run("deduplicates multiple outputs with surrounding whitespace", func(t *testing.T) {
-		t.Parallel()
-		var buf bytes.Buffer
-		path := filepath.Join(t.TempDir(), "out.log")
-		outputs, err := bindTestFlags(t, "-o", " file ", "-o", "stdout", "-o", "file", "-o", " stdout ", "--file", path).Open(&buf)
-		require.NoError(t, err)
+	lines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
+	if len(lines) != 1 {
+		t.Errorf("stdout line count = %d, want 1\noutput:\n%s", len(lines), buf.String())
+	}
+}
 
-		outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200})
-		require.NoError(t, outputs.Finish(prober.Summary{}))
+func TestOpenDeduplicatesMultipleSelections(t *testing.T) {
+	t.Parallel()
+	buf := new(bytes.Buffer)
+	path := filepath.Join(t.TempDir(), "out.log")
+	outputs, err := bindTestFlags(t, "-o", " file ", "-o", "stdout", "-o", "file", "-o", " stdout ", "--file", path).Open(buf)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-		assert.Len(t, bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n")), 1)
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		assert.Len(t, bytes.Split(bytes.TrimSpace(data), []byte("\n")), 1)
-	})
+	outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200})
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	t.Run("preserves selection order when deduplicating multiple outputs", func(t *testing.T) {
-		t.Parallel()
-		junitDir := t.TempDir()
+	stdoutLines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
+	if len(stdoutLines) != 1 {
+		t.Errorf("stdout line count = %d, want 1", len(stdoutLines))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) returned unexpected error: %v", path, err)
+	}
+	fileLines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(fileLines) != 1 {
+		t.Errorf("file line count = %d, want 1", len(fileLines))
+	}
+}
 
-		outputs, err := bindTestFlags(t, "-o", " summary ", "-o", "junit", "-o", "summary", "-o", " junit ", "--junit", junitDir).Open(failingWriter{})
-		require.NoError(t, err)
-		err = outputs.Finish(prober.Summary{Duration: time.Second})
-		require.Error(t, err)
-		summaryIdx := strings.Index(err.Error(), "summary: publish summary failed: boom")
-		junitIdx := strings.Index(err.Error(), "junit: publish summary failed:")
-		assert.Greater(t, summaryIdx, -1, err.Error())
-		assert.Greater(t, junitIdx, summaryIdx, err.Error())
-		assert.NotContains(t, err.Error(), "failed 2 times")
+func TestOpenPreservesSelectionOrderWhenDeduplicating(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		args       []string
+		wantFirst  string
+		wantSecond string
+	}{
+		{
+			name:       "summary_before_junit",
+			args:       []string{"-o", " summary ", "-o", "junit", "-o", "summary", "-o", " junit "},
+			wantFirst:  "summary: publish summary failed: boom",
+			wantSecond: "junit: publish summary failed:",
+		},
+		{
+			name:       "junit_before_summary",
+			args:       []string{"-o", " junit ", "-o", "summary", "-o", "junit", "-o", " summary "},
+			wantFirst:  "junit: publish summary failed:",
+			wantSecond: "summary: publish summary failed: boom",
+		},
+	}
 
-		outputs, err = bindTestFlags(t, "-o", " junit ", "-o", "summary", "-o", "junit", "-o", " summary ", "--junit", junitDir).Open(failingWriter{})
-		require.NoError(t, err)
-		err = outputs.Finish(prober.Summary{Duration: time.Second})
-		require.Error(t, err)
-		summaryIdx = strings.Index(err.Error(), "summary: publish summary failed: boom")
-		junitIdx = strings.Index(err.Error(), "junit: publish summary failed:")
-		assert.Greater(t, junitIdx, -1, err.Error())
-		assert.Greater(t, summaryIdx, junitIdx, err.Error())
-		assert.NotContains(t, err.Error(), "failed 2 times")
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := append(append([]string(nil), tc.args...), "--junit", t.TempDir())
+			outputs, err := bindTestFlags(t, args...).Open(failingWriter{})
+			if err != nil {
+				t.Fatalf("Open(%v) returned unexpected error: %v", args, err)
+			}
+			err = outputs.Finish(prober.Summary{Duration: time.Second})
+			if err == nil {
+				t.Fatalf("Finish() returned nil error, want grouped output errors")
+			}
+			msg := err.Error()
+			firstIdx := strings.Index(msg, tc.wantFirst)
+			secondIdx := strings.Index(msg, tc.wantSecond)
+			if firstIdx < 0 || secondIdx <= firstIdx {
+				t.Errorf("Finish() err = %q, want %q before %q", msg, tc.wantFirst, tc.wantSecond)
+			}
+			if strings.Contains(msg, "failed 2 times") {
+				t.Errorf("Finish() err = %q, want deduplicated single failure per output", msg)
+			}
+		})
+	}
 }
 
 func TestOutputsWriteStdoutAndSummaryToWriter(t *testing.T) {
 	t.Parallel()
-	var buf bytes.Buffer
-	outputs, err := bindTestFlags(t, "-o", "stdout", "-o", "summary").Open(&buf)
-	require.NoError(t, err)
+	buf := new(bytes.Buffer)
+	outputs, err := bindTestFlags(t, "-o", "stdout", "-o", "summary").Open(buf)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-	outputs.Publish(prober.Result{URL: "https://bad.example.com", Up: false, Status: 500, Error: "boom"})
+	res := prober.Result{URL: "https://bad.example.com", Up: false, Status: 500, Error: "boom"}
+	outputs.Publish(res)
 	err = outputs.Finish(prober.Summary{
 		Total:    1,
 		Failed:   1,
 		Duration: 1234 * time.Millisecond,
-		Results:  []prober.Result{{URL: "https://bad.example.com", Up: false, Status: 500, Error: "boom"}},
+		Results:  []prober.Result{res},
 	})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	require.Len(t, lines, 3)
+	if len(lines) != 3 {
+		t.Fatalf("output line count = %d, want 3\noutput:\n%s", len(lines), buf.String())
+	}
 	var first map[string]any
-	require.NoError(t, json.Unmarshal([]byte(lines[0]), &first))
-	assert.Equal(t, "Uptime check failed", first["msg"])
-	assert.Equal(t, "boom", first["error"])
-	assert.Equal(t, "Summary: total=1 passed=0 failed=1 skipped=0 duration=1.234s", lines[1])
-	assert.Equal(t, "FAILED https://bad.example.com status=500 reason=boom", lines[2])
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("json.Unmarshal(%q) returned unexpected error: %v", lines[0], err)
+	}
+	if got, want := first["msg"], "Uptime check failed"; got != want {
+		t.Errorf("line 0 msg = %v, want %q", got, want)
+	}
+	if got, want := first["error"], "boom"; got != want {
+		t.Errorf("line 0 error = %v, want %q", got, want)
+	}
+	if got, want := lines[1], "Summary: total=1 passed=0 failed=1 skipped=0 duration=1.234s"; got != want {
+		t.Errorf("line 1 = %q, want %q", got, want)
+	}
+	if got, want := lines[2], "FAILED https://bad.example.com status=500 reason=boom"; got != want {
+		t.Errorf("line 2 = %q, want %q", got, want)
+	}
 }
 
 func TestOutputsWriteStdoutAttributes(t *testing.T) {
 	t.Parallel()
-	var buf bytes.Buffer
-	outputs, err := bindTestFlags(t, "-o", "stdout").Open(&buf)
-	require.NoError(t, err)
+	buf := new(bytes.Buffer)
+	outputs, err := bindTestFlags(t, "-o", "stdout").Open(buf)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
 	outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200, LatencyMS: 10, Tags: map[string]string{"service": "web"}})
 	outputs.Publish(prober.Result{URL: "http://example.com/down", Up: false, Status: 500, LatencyMS: 20, Error: "boom", FailedAssertion: "status == 200"})
-	require.NoError(t, outputs.Finish(prober.Summary{}))
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
 	lines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
-	require.Len(t, lines, 2)
+	if len(lines) != 2 {
+		t.Fatalf("stdout line count = %d, want 2", len(lines))
+	}
+
+	ignoreTime := cmpopts.IgnoreMapEntries(func(k string, _ any) bool { return k == "time" })
 
 	var first map[string]any
+	if err := json.Unmarshal(lines[0], &first); err != nil {
+		t.Fatalf("json.Unmarshal(line 0) returned unexpected error: %v", err)
+	}
+	wantFirst := map[string]any{
+		"msg":        "Uptime check passed",
+		"level":      "INFO",
+		"url":        "http://example.com",
+		"up":         true,
+		"status":     float64(200),
+		"latency_ms": float64(10),
+		"service":    "web",
+	}
+	if diff := cmp.Diff(wantFirst, first, ignoreTime); diff != "" {
+		t.Errorf("passing stdout JSON mismatch (-want +got):\n%s", diff)
+	}
+
 	var second map[string]any
-	require.NoError(t, json.Unmarshal(lines[0], &first))
-	require.NoError(t, json.Unmarshal(lines[1], &second))
-
-	assert.Equal(t, "Uptime check passed", first["msg"])
-	assert.Equal(t, "INFO", first["level"])
-	assert.Equal(t, "http://example.com", first["url"])
-	assert.Equal(t, true, first["up"])
-	assert.Equal(t, float64(200), first["status"])
-	assert.Equal(t, float64(10), first["latency_ms"])
-	assert.Equal(t, "web", first["service"])
-	assert.NotContains(t, first, "error")
-	assert.NotContains(t, first, "failed_assertion")
-
-	assert.Equal(t, "Uptime check failed", second["msg"])
-	assert.Equal(t, "ERROR", second["level"])
-	assert.Equal(t, "http://example.com/down", second["url"])
-	assert.Equal(t, false, second["up"])
-	assert.Equal(t, float64(500), second["status"])
-	assert.Equal(t, float64(20), second["latency_ms"])
-	assert.Equal(t, "boom", second["error"])
-	assert.Equal(t, "status == 200", second["failed_assertion"])
+	if err := json.Unmarshal(lines[1], &second); err != nil {
+		t.Fatalf("json.Unmarshal(line 1) returned unexpected error: %v", err)
+	}
+	wantSecond := map[string]any{
+		"msg":              "Uptime check failed",
+		"level":            "ERROR",
+		"url":              "http://example.com/down",
+		"up":               false,
+		"status":           float64(500),
+		"latency_ms":       float64(20),
+		"error":            "boom",
+		"failed_assertion": "status == 200",
+	}
+	if diff := cmp.Diff(wantSecond, second, ignoreTime); diff != "" {
+		t.Errorf("failing stdout JSON mismatch (-want +got):\n%s", diff)
+	}
 }
 
-func TestOutputsWriteSummary(t *testing.T) {
+func TestOutputsWriteSummaryOmitsPassingTargets(t *testing.T) {
 	t.Parallel()
+	buf := new(bytes.Buffer)
+	outputs, err := bindTestFlags(t, "-o", "summary").Open(buf)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-	t.Run("omits passing targets from failed lines", func(t *testing.T) {
-		t.Parallel()
-		var buf bytes.Buffer
-		outputs, err := bindTestFlags(t, "-o", "summary").Open(&buf)
-		require.NoError(t, err)
-
-		err = outputs.Finish(prober.Summary{
-			Total:    2,
-			Passed:   1,
-			Failed:   1,
-			Skipped:  0,
-			Duration: 1234 * time.Millisecond,
-			Results: []prober.Result{
-				{URL: "https://ok.example.com", Up: true, Status: 200},
-				{URL: "https://bad.example.com", Up: false, Status: 500, FailedAssertion: "status == 200"},
-			},
-		})
-		require.NoError(t, err)
-		assert.Contains(t, buf.String(), "Summary: total=2 passed=1 failed=1 skipped=0 duration=1.234s")
-		assert.Contains(t, buf.String(), "FAILED https://bad.example.com status=500 reason=status == 200")
-		assert.NotContains(t, buf.String(), "ok.example.com")
+	err = outputs.Finish(prober.Summary{
+		Total:    2,
+		Passed:   1,
+		Failed:   1,
+		Duration: 1234 * time.Millisecond,
+		Results: []prober.Result{
+			{URL: "https://ok.example.com", Up: true, Status: 200},
+			{URL: "https://bad.example.com", Up: false, Status: 500, FailedAssertion: "status == 200"},
+		},
 	})
-
-	t.Run("propagates writer errors", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "summary").Open(failingWriter{})
-		require.NoError(t, err)
-
-		err = outputs.Finish(prober.Summary{Duration: time.Second})
-		assert.EqualError(t, err, "output errors:\n  summary: publish summary failed: boom")
-	})
+	if err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
+	got := buf.String()
+	want := "Summary: total=2 passed=1 failed=1 skipped=0 duration=1.234s\n" +
+		"FAILED https://bad.example.com status=500 reason=status == 200\n"
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("summary output mismatch (-want +got):\n%s", diff)
+	}
 }
 
-func TestOutputsAppendFileLog(t *testing.T) {
+func TestOutputsWriteSummaryPropagatesWriterError(t *testing.T) {
 	t.Parallel()
+	outputs, err := bindTestFlags(t, "-o", "summary").Open(failingWriter{})
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-	t.Run("writes passing result without failed_assertion or error keys", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "out.log")
-		outputs, err := bindTestFlags(t, "-o", "file", "--file", path).Open(nil)
-		require.NoError(t, err)
+	err = outputs.Finish(prober.Summary{Duration: time.Second})
+	want := "output errors:\n  summary: publish summary failed: boom"
+	if err == nil || err.Error() != want {
+		t.Errorf("Finish() err = %v, want %q", err, want)
+	}
+}
 
-		ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-		outputs.Publish(prober.Result{URL: "http://example.com", Up: true, Status: 200, LatencyMS: 42, Tags: map[string]string{"env": "test"}, Timestamp: ts})
-		require.NoError(t, outputs.Finish(prober.Summary{}))
+func TestOutputsAppendFileLogPassing(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "out.log")
+	outputs, err := bindTestFlags(t, "-o", "file", "--file", path).Open(nil)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		var got fileLogSchema
-		require.NoError(t, json.Unmarshal(bytes.TrimSpace(data), &got))
-		assert.Equal(t, fileLogSchema{
-			Timestamp: "2026-01-02T03:04:05Z",
-			URL:       "http://example.com",
-			Up:        true,
-			Status:    200,
-			LatencyMS: 42,
-			Tags:      map[string]string{"env": "test"},
-		}, got)
-		assert.NotContains(t, string(data), `"failed_assertion"`)
-		assert.NotContains(t, string(data), `"error"`)
+	ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	outputs.Publish(prober.Result{
+		URL:       "http://example.com",
+		Up:        true,
+		Status:    200,
+		LatencyMS: 42,
+		Tags:      map[string]string{"env": "test"},
+		Timestamp: ts,
 	})
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	t.Run("records failed assertion without error key", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "out.log")
-		outputs, err := bindTestFlags(t, "-o", "file", "--file", path).Open(nil)
-		require.NoError(t, err)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) returned unexpected error: %v", path, err)
+	}
+	var got fileLogSchema
+	if err := json.Unmarshal(bytes.TrimSpace(data), &got); err != nil {
+		t.Fatalf("json.Unmarshal(%q) returned unexpected error: %v", data, err)
+	}
+	want := fileLogSchema{
+		Timestamp: "2026-01-02T03:04:05Z",
+		URL:       "http://example.com",
+		Up:        true,
+		Status:    200,
+		LatencyMS: 42,
+		Tags:      map[string]string{"env": "test"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("file log entry mismatch (-want +got):\n%s", diff)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(data), &raw); err != nil {
+		t.Fatalf("json.Unmarshal raw returned unexpected error: %v", err)
+	}
+	for _, omitted := range []string{"failed_assertion", "error"} {
+		if _, exists := raw[omitted]; exists {
+			t.Errorf("file log JSON contains key %q, want omitted", omitted)
+		}
+	}
+}
 
-		ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-		outputs.Publish(prober.Result{
-			URL:             "http://example.com",
-			Up:              false,
-			Status:          500,
-			LatencyMS:       42,
-			FailedAssertion: "status == 200",
-			Timestamp:       ts,
-		})
-		require.NoError(t, outputs.Finish(prober.Summary{}))
+func TestOutputsAppendFileLogFailedAssertion(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "out.log")
+	outputs, err := bindTestFlags(t, "-o", "file", "--file", path).Open(nil)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		var got map[string]any
-		require.NoError(t, json.Unmarshal(bytes.TrimSpace(data), &got))
-		assert.Equal(t, false, got["up"])
-		assert.Equal(t, "status == 200", got["failed_assertion"])
-		assert.NotContains(t, got, "error")
+	ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	outputs.Publish(prober.Result{
+		URL:             "http://example.com",
+		Up:              false,
+		Status:          500,
+		LatencyMS:       42,
+		FailedAssertion: "status == 200",
+		Timestamp:       ts,
 	})
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) returned unexpected error: %v", path, err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(data), &got); err != nil {
+		t.Fatalf("json.Unmarshal(%q) returned unexpected error: %v", data, err)
+	}
+	want := map[string]any{
+		"time":             "2026-01-02T03:04:05Z",
+		"url":              "http://example.com",
+		"up":               false,
+		"status":           float64(500),
+		"latency_ms":       float64(42),
+		"failed_assertion": "status == 200",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("failed assertion file log JSON mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestOutputsWriteJUnitReport(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "report.xml")
 	outputs, err := bindTestFlags(t, "-o", "junit", "--junit", path).Open(nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
 	passing := prober.Result{Name: "homepage", URL: "https://example.com", Up: true, Status: 200, LatencyMS: 15, Timestamp: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Body: "ok"}
 	failedAssertion := prober.Result{Name: "api", URL: "https://api.example.com", Up: false, Status: 500, LatencyMS: 35, FailedAssertion: "status == 200", Timestamp: time.Date(2026, 1, 2, 3, 4, 6, 0, time.UTC), Body: "failure"}
-	failedError := prober.Result{Name: "backend", URL: "https://backend.example.com", Up: false, Status: 0, LatencyMS: 50, Error: "connection refused", Timestamp: time.Date(2026, 1, 2, 3, 4, 7, 0, time.UTC)}
+	failedError := prober.Result{Name: "backend", URL: "https://backend.example.com", Up: false, LatencyMS: 50, Error: "connection refused", Timestamp: time.Date(2026, 1, 2, 3, 4, 7, 0, time.UTC)}
 	skipped := prober.Result{Name: "disabled-target", URL: "https://disabled.example.com", Timestamp: time.Date(2026, 1, 2, 3, 4, 4, 0, time.UTC)}
 
 	outputs.Publish(passing)
 	outputs.Publish(failedAssertion)
 	outputs.Publish(failedError)
-	require.NoError(t, outputs.Finish(prober.Summary{
+	err = outputs.Finish(prober.Summary{
 		Total:          3,
 		Passed:         1,
 		Failed:         2,
@@ -364,253 +519,298 @@ func TestOutputsWriteJUnitReport(t *testing.T) {
 		Duration:       1500 * time.Millisecond,
 		Results:        []prober.Result{passing, failedAssertion, failedError},
 		SkippedResults: []prober.Result{skipped},
-	}))
+	})
+	if err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
 	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Contains(t, string(data), xml.Header)
-
-	var report junitTestSuite
-	require.NoError(t, xml.Unmarshal(data, &report))
-	assert.Equal(t, "prober", report.Name)
-	assert.Equal(t, 4, report.Tests)
-	assert.Equal(t, 2, report.Failures)
-	assert.Equal(t, 1, report.Skipped)
-	assert.Equal(t, "1.500", report.Time)
-	assert.Equal(t, "2026-01-02T03:04:04Z", report.Timestamp)
-	require.Len(t, report.TestCases, 4)
-
-	assert.Equal(t, "disabled-target", report.TestCases[0].Name)
-	assert.NotNil(t, report.TestCases[0].Skipped)
-
-	assert.Equal(t, "homepage", report.TestCases[1].Name)
-	assert.Nil(t, report.TestCases[1].Failure)
-	assert.Equal(t, "ok", report.TestCases[1].SystemOut)
-
-	assert.Equal(t, "api", report.TestCases[2].Name)
-	if assert.NotNil(t, report.TestCases[2].Failure) {
-		assert.Equal(t, "status == 200", report.TestCases[2].Failure.Message)
-		assert.Equal(t, "assertion", report.TestCases[2].Failure.Type)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) returned unexpected error: %v", path, err)
 	}
-	assert.Equal(t, "failure", report.TestCases[2].SystemOut)
-
-	assert.Equal(t, "backend", report.TestCases[3].Name)
-	if assert.NotNil(t, report.TestCases[3].Failure) {
-		assert.Equal(t, "connection refused", report.TestCases[3].Failure.Message)
-		assert.Equal(t, "error", report.TestCases[3].Failure.Type)
+	if !strings.HasPrefix(string(data), xml.Header) {
+		t.Errorf("JUnit XML does not start with xml.Header %q:\n%s", xml.Header, data)
 	}
-	assert.Empty(t, report.TestCases[3].SystemOut)
+
+	var got junitTestSuite
+	if err := xml.Unmarshal(data, &got); err != nil {
+		t.Fatalf("xml.Unmarshal returned unexpected error: %v", err)
+	}
+	want := junitTestSuite{
+		XMLName:   xml.Name{Local: "testsuite"},
+		Name:      "prober",
+		Tests:     4,
+		Failures:  2,
+		Skipped:   1,
+		Time:      "1.500",
+		Timestamp: "2026-01-02T03:04:04Z",
+		TestCases: []junitTestCase{
+			{
+				Name:      "disabled-target",
+				ClassName: "prober",
+				Time:      "0.000",
+				Skipped:   &junitSkipped{Message: "target disabled"},
+			},
+			{
+				Name:      "homepage",
+				ClassName: "prober",
+				Time:      "0.015",
+				SystemOut: "ok",
+			},
+			{
+				Name:      "api",
+				ClassName: "prober",
+				Time:      "0.035",
+				Failure:   &junitFailure{Message: "status == 200", Type: "assertion", Body: "status == 200"},
+				SystemOut: "failure",
+			},
+			{
+				Name:      "backend",
+				ClassName: "prober",
+				Time:      "0.050",
+				Failure:   &junitFailure{Message: "connection refused", Type: "error", Body: "connection refused"},
+			},
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("JUnit report mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestOutputsReportJUnitWriteFailureOnce(t *testing.T) {
 	t.Parallel()
+	tests := []struct {
+		name  string
+		setup func(t *testing.T) string
+	}{
+		{
+			name: "parent_is_regular_file",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				parent := filepath.Join(t.TempDir(), "regular-file")
+				if err := os.WriteFile(parent, []byte("x"), 0o644); err != nil {
+					t.Fatalf("Setup: write %q: %v", parent, err)
+				}
+				return filepath.Join(parent, "report.xml")
+			},
+		},
+		{
+			name: "path_is_directory",
+			setup: func(t *testing.T) string {
+				t.Helper()
+				return t.TempDir()
+			},
+		},
+	}
 
-	t.Run("parent path is a regular file", func(t *testing.T) {
-		t.Parallel()
-		parent := filepath.Join(t.TempDir(), "regular-file")
-		require.NoError(t, os.WriteFile(parent, []byte("x"), 0o644))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reportPath := tc.setup(t)
+			outputs, err := bindTestFlags(t, "-o", "junit", "--junit", reportPath).Open(nil)
+			if err != nil {
+				t.Fatalf("Open() returned unexpected error: %v", err)
+			}
 
-		outputs, err := bindTestFlags(t, "-o", "junit", "--junit", filepath.Join(parent, "report.xml")).Open(nil)
-		require.NoError(t, err)
-
-		err = outputs.Finish(prober.Summary{Duration: time.Second})
-		require.Error(t, err)
-		assert.True(t, strings.HasPrefix(err.Error(), "output errors:\n  junit: publish summary failed: "), err.Error())
-		assert.NotContains(t, err.Error(), "close failed")
-	})
-
-	t.Run("report path is a directory", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "junit", "--junit", t.TempDir()).Open(nil)
-		require.NoError(t, err)
-
-		err = outputs.Finish(prober.Summary{Duration: time.Second})
-		require.Error(t, err)
-		assert.True(t, strings.HasPrefix(err.Error(), "output errors:\n  junit: publish summary failed: "), err.Error())
-		assert.NotContains(t, err.Error(), "close failed")
-	})
+			err = outputs.Finish(prober.Summary{Duration: time.Second})
+			if err == nil {
+				t.Fatal("Finish() returned nil error, want write error")
+			}
+			wantPrefix := "output errors:\n  junit: publish summary failed: "
+			if !strings.HasPrefix(err.Error(), wantPrefix) {
+				t.Errorf("Finish() err = %q, want prefix %q", err.Error(), wantPrefix)
+			}
+			if strings.Contains(err.Error(), "close failed") {
+				t.Errorf("Finish() err = %q, want no duplicate close error", err.Error())
+			}
+		})
+	}
 }
 
-func TestOutputsSendStatsDGauges(t *testing.T) {
+func TestOutputsSendStatsDDatadogUp(t *testing.T) {
 	t.Parallel()
+	conn, addr := listenUDP(t)
+	outputs, err := bindTestFlags(t, "-o", "statsd-datadog", "--statsd-datadog", addr).Open(nil)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-	t.Run("datadog emits namespace, tags, and ssl_days_left when positive", func(t *testing.T) {
-		t.Parallel()
-		conn, addr := listenUDP(t)
-		outputs, err := bindTestFlags(t, "-o", "statsd-datadog", "--statsd-datadog", addr).Open(nil)
-		require.NoError(t, err)
-
-		res := prober.Result{
-			URL:         "https://example.com",
-			Up:          true,
-			Status:      200,
-			LatencyMS:   42,
-			SSLDaysLeft: 30,
-			Tags:        map[string]string{"environment": "prod", "team": "web"},
-		}
-		outputs.Publish(res)
-		require.NoError(t, outputs.Finish(prober.Summary{}))
-
-		got := readDatagrams(t, conn,
-			"custom_monitoring.uptime_prober.status:1|g",
-			"custom_monitoring.uptime_prober.latency_ms:42|g",
-			"custom_monitoring.uptime_prober.ssl_days_left:30|g",
-		)
-		metrics := parseStatsDMetrics(t, got)
-		wantTags := []string{"url:https://example.com", "environment:prod", "team:web"}
-
-		status, ok := metrics["custom_monitoring.uptime_prober.status"]
-		require.True(t, ok, "missing status metric in %q", got)
-		assert.Equal(t, "1|g", status.value)
-		assert.ElementsMatch(t, wantTags, status.tags)
-
-		latency, ok := metrics["custom_monitoring.uptime_prober.latency_ms"]
-		require.True(t, ok, "missing latency_ms metric in %q", got)
-		assert.Equal(t, "42|g", latency.value)
-		assert.ElementsMatch(t, wantTags, latency.tags)
-
-		ssl, ok := metrics["custom_monitoring.uptime_prober.ssl_days_left"]
-		require.True(t, ok, "missing ssl_days_left metric in %q", got)
-		assert.Equal(t, "30|g", ssl.value)
-		assert.ElementsMatch(t, wantTags, ssl.tags)
+	outputs.Publish(prober.Result{
+		URL:         "https://example.com",
+		Up:          true,
+		Status:      200,
+		LatencyMS:   42,
+		SSLDaysLeft: 30,
+		Tags:        map[string]string{"environment": "prod", "team": "web"},
 	})
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	t.Run("datadog emits zero status when down and omits ssl_days_left when non-positive", func(t *testing.T) {
-		t.Parallel()
-		conn, addr := listenUDP(t)
-		outputs, err := bindTestFlags(t, "-o", "statsd-datadog", "--statsd-datadog", addr).Open(nil)
-		require.NoError(t, err)
+	raw := readDatagrams(t, conn,
+		"custom_monitoring.uptime_prober.status:1|g",
+		"custom_monitoring.uptime_prober.latency_ms:42|g",
+		"custom_monitoring.uptime_prober.ssl_days_left:30|g",
+	)
+	got := parseStatsDMetrics(t, raw)
+	wantTags := []string{"url:https://example.com", "environment:prod", "team:web"}
+	want := map[string]parsedStatsDMetric{
+		"custom_monitoring.uptime_prober.status":        {Value: "1|g", Tags: wantTags},
+		"custom_monitoring.uptime_prober.latency_ms":    {Value: "42|g", Tags: wantTags},
+		"custom_monitoring.uptime_prober.ssl_days_left": {Value: "30|g", Tags: wantTags},
+	}
+	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("Datadog StatsD metrics mismatch (-want +got):\n%s\nraw:\n%s", diff, raw)
+	}
+}
 
-		outputs.Publish(prober.Result{
-			URL:         "https://down.example.com",
-			Up:          false,
-			Status:      503,
-			LatencyMS:   15,
-			SSLDaysLeft: 0,
-		})
-		require.NoError(t, outputs.Finish(prober.Summary{}))
+func TestOutputsSendStatsDDatadogDown(t *testing.T) {
+	t.Parallel()
+	conn, addr := listenUDP(t)
+	outputs, err := bindTestFlags(t, "-o", "statsd-datadog", "--statsd-datadog", addr).Open(nil)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-		got := readDatagrams(t, conn,
-			"custom_monitoring.uptime_prober.status:0|g",
-			"custom_monitoring.uptime_prober.latency_ms:15|g",
-		)
-		metrics := parseStatsDMetrics(t, got)
-		wantTags := []string{"url:https://down.example.com"}
-
-		status, ok := metrics["custom_monitoring.uptime_prober.status"]
-		require.True(t, ok, "missing status metric in %q", got)
-		assert.Equal(t, "0|g", status.value)
-		assert.ElementsMatch(t, wantTags, status.tags)
-
-		latency, ok := metrics["custom_monitoring.uptime_prober.latency_ms"]
-		require.True(t, ok, "missing latency_ms metric in %q", got)
-		assert.Equal(t, "15|g", latency.value)
-		assert.ElementsMatch(t, wantTags, latency.tags)
-
-		assert.NotContains(t, got, "ssl_days_left")
+	outputs.Publish(prober.Result{
+		URL:         "https://down.example.com",
+		Up:          false,
+		Status:      503,
+		LatencyMS:   15,
+		SSLDaysLeft: 0,
 	})
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	t.Run("gcp appends environment and team suffix, tags only url, and omits ssl_days_left", func(t *testing.T) {
-		t.Parallel()
-		conn, addr := listenUDP(t)
-		outputs, err := bindTestFlags(t, "-o", "statsd-gcp", "--statsd-gcp", addr).Open(nil)
-		require.NoError(t, err)
+	raw := readDatagrams(t, conn,
+		"custom_monitoring.uptime_prober.status:0|g",
+		"custom_monitoring.uptime_prober.latency_ms:15|g",
+	)
+	got := parseStatsDMetrics(t, raw)
+	wantTags := []string{"url:https://down.example.com"}
+	want := map[string]parsedStatsDMetric{
+		"custom_monitoring.uptime_prober.status":     {Value: "0|g", Tags: wantTags},
+		"custom_monitoring.uptime_prober.latency_ms": {Value: "15|g", Tags: wantTags},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Datadog down StatsD metrics mismatch (-want +got):\n%s\nraw:\n%s", diff, raw)
+	}
+}
 
-		outputs.Publish(prober.Result{
-			URL:         "https://example.com",
-			Up:          true,
-			Status:      200,
-			LatencyMS:   42,
-			SSLDaysLeft: 30,
-			Tags:        map[string]string{"environment": "prod", "team": "web", "region": "us"},
-		})
-		require.NoError(t, outputs.Finish(prober.Summary{}))
+func TestOutputsSendStatsDGCPWithEnvAndTeam(t *testing.T) {
+	t.Parallel()
+	conn, addr := listenUDP(t)
+	outputs, err := bindTestFlags(t, "-o", "statsd-gcp", "--statsd-gcp", addr).Open(nil)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 
-		got := readDatagrams(t, conn,
-			"uptime_prober.status.env_prod.team_web:1|g",
-			"uptime_prober.latency_ms.env_prod.team_web:42|g",
-		)
-		metrics := parseStatsDMetrics(t, got)
-		wantTags := []string{"url:https://example.com"}
-
-		status, ok := metrics["uptime_prober.status.env_prod.team_web"]
-		require.True(t, ok, "missing status metric in %q", got)
-		assert.Equal(t, "1|g", status.value)
-		assert.Equal(t, wantTags, status.tags)
-
-		latency, ok := metrics["uptime_prober.latency_ms.env_prod.team_web"]
-		require.True(t, ok, "missing latency_ms metric in %q", got)
-		assert.Equal(t, "42|g", latency.value)
-		assert.Equal(t, wantTags, latency.tags)
-
-		assert.NotContains(t, got, "ssl_days_left")
-		assert.NotContains(t, got, "custom_monitoring.")
+	outputs.Publish(prober.Result{
+		URL:         "https://example.com",
+		Up:          true,
+		Status:      200,
+		LatencyMS:   42,
+		SSLDaysLeft: 30,
+		Tags:        map[string]string{"environment": "prod", "team": "web", "region": "us"},
 	})
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	t.Run("gcp uses unsuffixed names without both environment and team tags and emits zero status when down", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			label string
-			tags  map[string]string
-		}{
-			{label: "no tags", tags: nil},
-			{label: "only environment", tags: map[string]string{"environment": "prod"}},
-			{label: "only team", tags: map[string]string{"team": "web"}},
-		} {
-			t.Run(tc.label, func(t *testing.T) {
-				t.Parallel()
-				conn, addr := listenUDP(t)
-				outputs, err := bindTestFlags(t, "-o", "statsd-gcp", "--statsd-gcp", addr).Open(nil)
-				require.NoError(t, err)
+	raw := readDatagrams(t, conn,
+		"uptime_prober.status.env_prod.team_web:1|g",
+		"uptime_prober.latency_ms.env_prod.team_web:42|g",
+	)
+	got := parseStatsDMetrics(t, raw)
+	wantTags := []string{"url:https://example.com"}
+	want := map[string]parsedStatsDMetric{
+		"uptime_prober.status.env_prod.team_web":     {Value: "1|g", Tags: wantTags},
+		"uptime_prober.latency_ms.env_prod.team_web": {Value: "42|g", Tags: wantTags},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("GCP StatsD metrics mismatch (-want +got):\n%s\nraw:\n%s", diff, raw)
+	}
+}
 
-				outputs.Publish(prober.Result{
-					URL:       "https://down.example.com",
-					Up:        false,
-					Status:    500,
-					LatencyMS: 18,
-					Tags:      tc.tags,
-				})
-				require.NoError(t, outputs.Finish(prober.Summary{}))
+func TestOutputsSendStatsDGCPUnsuffixed(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		tags map[string]string
+	}{
+		{name: "no_tags", tags: nil},
+		{name: "only_environment", tags: map[string]string{"environment": "prod"}},
+		{name: "only_team", tags: map[string]string{"team": "web"}},
+	}
 
-				got := readDatagrams(t, conn,
-					"uptime_prober.status:0|g",
-					"uptime_prober.latency_ms:18|g",
-				)
-				metrics := parseStatsDMetrics(t, got)
-				wantTags := []string{"url:https://down.example.com"}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conn, addr := listenUDP(t)
+			outputs, err := bindTestFlags(t, "-o", "statsd-gcp", "--statsd-gcp", addr).Open(nil)
+			if err != nil {
+				t.Fatalf("Open() returned unexpected error: %v", err)
+			}
 
-				status, ok := metrics["uptime_prober.status"]
-				require.True(t, ok, "missing status metric in %q", got)
-				assert.Equal(t, "0|g", status.value)
-				assert.Equal(t, wantTags, status.tags)
-
-				latency, ok := metrics["uptime_prober.latency_ms"]
-				require.True(t, ok, "missing latency_ms metric in %q", got)
-				assert.Equal(t, "18|g", latency.value)
-				assert.Equal(t, wantTags, latency.tags)
-
-				assert.NotContains(t, got, ".env_")
-				assert.NotContains(t, got, ".team_")
+			outputs.Publish(prober.Result{
+				URL:       "https://down.example.com",
+				Up:        false,
+				Status:    500,
+				LatencyMS: 18,
+				Tags:      tc.tags,
 			})
-		}
-	})
+			if err := outputs.Finish(prober.Summary{}); err != nil {
+				t.Fatalf("Finish() returned unexpected error: %v", err)
+			}
+
+			raw := readDatagrams(t, conn,
+				"uptime_prober.status:0|g",
+				"uptime_prober.latency_ms:18|g",
+			)
+			got := parseStatsDMetrics(t, raw)
+			wantTags := []string{"url:https://down.example.com"}
+			want := map[string]parsedStatsDMetric{
+				"uptime_prober.status":     {Value: "0|g", Tags: wantTags},
+				"uptime_prober.latency_ms": {Value: "18|g", Tags: wantTags},
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("GCP unsuffixed StatsD metrics (%v) mismatch (-want +got):\n%s\nraw:\n%s", tc.tags, diff, raw)
+			}
+		})
+	}
 }
 
 func TestOutputsReportStatsDBackgroundSendFailure(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{outputStatsdDatadog, outputStatsdGCP} {
-		t.Run(name, func(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+	}{
+		{name: "statsd_datadog", output: outputStatsDDatadog},
+		{name: "statsd_gcp", output: outputStatsDGCP},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			// Nothing listens on this socket, so every background write fails.
 			addr := "unix://" + filepath.Join(t.TempDir(), "missing.sock")
-			outputs, err := bindTestFlags(t, "-o", name, "--"+name, addr).Open(nil)
-			require.NoError(t, err)
+			outputs, err := bindTestFlags(t, "-o", tc.output, "--"+tc.output, addr).Open(nil)
+			if err != nil {
+				t.Fatalf("Open(%s) returned unexpected error: %v", tc.output, err)
+			}
 
 			outputs.Publish(prober.Result{URL: "https://example.com", Up: true})
 			err = outputs.Finish(prober.Summary{})
-			require.Error(t, err)
-			assert.ErrorContains(t, err, name)
-			assert.ErrorContains(t, err, "missing.sock")
+			if err == nil {
+				t.Fatalf("Finish(%s) returned nil error, want send error", tc.output)
+			}
+			for _, want := range []string{tc.output, "missing.sock"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Finish(%s) err = %q, want substring %q", tc.output, err.Error(), want)
+				}
+			}
 		})
 	}
 }
@@ -620,102 +820,132 @@ func TestOpenAppliesDefaults(t *testing.T) {
 	t.Chdir(t.TempDir())
 
 	outputs, err := bindTestFlags(t, "-o", "file", "-o", "junit").Open(nil)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
 	outputs.Publish(prober.Result{URL: "http://example.com", Up: true})
-	require.NoError(t, outputs.Finish(prober.Summary{}))
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	assert.FileExists(t, "prober.log")
-	assert.FileExists(t, "prober.xml")
+	for _, wantFile := range []string{"prober.log", "prober.xml"} {
+		if _, err := os.Stat(wantFile); err != nil {
+			t.Errorf("os.Stat(%q) returned unexpected error: %v", wantFile, err)
+		}
+	}
 }
 
 func TestOpenAppliesStatsDDefaults(t *testing.T) {
 	t.Parallel()
 	var got []string
 	builders := map[string]constructorFunc{
-		outputStatsdDatadog: func(_ io.Writer, addr string) (publisher, error) {
+		outputStatsDDatadog: func(_ io.Writer, addr string) (publisher, error) {
 			got = append(got, addr)
 			return &fakeAdapter{}, nil
 		},
-		outputStatsdGCP: func(_ io.Writer, addr string) (publisher, error) {
+		outputStatsDGCP: func(_ io.Writer, addr string) (publisher, error) {
 			got = append(got, addr)
 			return &fakeAdapter{}, nil
 		},
 	}
 
 	outputs, err := bindTestFlags(t, "-o", "statsd-datadog", "-o", "statsd-gcp").openWith(nil, builders)
-	require.NoError(t, err)
-	require.NoError(t, outputs.Finish(prober.Summary{}))
+	if err != nil {
+		t.Fatalf("openWith() returned unexpected error: %v", err)
+	}
+	if err := outputs.Finish(prober.Summary{}); err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
 
-	assert.Equal(t, []string{"127.0.0.1:8125", "127.0.0.1:8125"}, got)
+	want := []string{"127.0.0.1:8125", "127.0.0.1:8125"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("StatsD default addresses mismatch (-want +got):\n%s", diff)
+	}
 }
 
 func TestOpenRejectsBadSelections(t *testing.T) {
 	t.Parallel()
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "unknown_output",
+			args:    []string{"-o", "unknown"},
+			wantErr: `invalid output "unknown" (allowed: summary, junit, stdout, file, statsd-datadog, statsd-gcp)`,
+		},
+		{
+			name:    "unknown_output_before_setting",
+			args:    []string{"-o", "unknown", "--file", "out.log"},
+			wantErr: `invalid output "unknown" (allowed: summary, junit, stdout, file, statsd-datadog, statsd-gcp)`,
+		},
+		{
+			name:    "setting_for_unselected_output",
+			args:    []string{"-o", "stdout", "--file", "out.log"},
+			wantErr: "--file requires -o file",
+		},
+		{
+			name:    "setting_without_selection",
+			args:    []string{"--statsd-datadog", "127.0.0.1:8125"},
+			wantErr: "--statsd-datadog requires -o statsd-datadog",
+		},
+		{
+			name:    "multiple_unselected_catalog_order",
+			args:    []string{"-o", "stdout", "--file", "out.log", "--junit", "report.xml"},
+			wantErr: "--junit requires -o junit",
+		},
+		{
+			name:    "empty_setting_for_selected",
+			args:    []string{"-o", "junit", "--junit", ""},
+			wantErr: "--junit is required when -o junit is set",
+		},
+		{
+			name:    "unselected_before_empty_in_catalog_order",
+			args:    []string{"-o", "file", "--file", "", "--junit", "report.xml"},
+			wantErr: "--junit requires -o junit",
+		},
+		{
+			name:    "empty_before_unselected_in_catalog_order",
+			args:    []string{"-o", "junit", "--junit", "", "--file", "out.log"},
+			wantErr: "--junit is required when -o junit is set",
+		},
+	}
 
-	t.Run("unknown output", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "unknown").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, `invalid output "unknown" (allowed: summary, junit, stdout, file, statsd-datadog, statsd-gcp)`)
-	})
-
-	t.Run("unknown output takes precedence over unselected setting", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "unknown", "--file", "out.log").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, `invalid output "unknown" (allowed: summary, junit, stdout, file, statsd-datadog, statsd-gcp)`)
-	})
-
-	t.Run("setting for unselected output", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "stdout", "--file", "out.log").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, "--file requires -o file")
-	})
-
-	t.Run("setting without any selection", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "--statsd-datadog", "127.0.0.1:8125").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, "--statsd-datadog requires -o statsd-datadog")
-	})
-
-	t.Run("multiple unselected settings fail in catalog order", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "stdout", "--file", "out.log", "--junit", "report.xml").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, "--junit requires -o junit")
-	})
-
-	t.Run("empty setting for selected output", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "junit", "--junit", "").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, "--junit is required when -o junit is set")
-	})
-
-	t.Run("mixed unselected and empty selected settings fail in catalog order", func(t *testing.T) {
-		t.Parallel()
-		outputs, err := bindTestFlags(t, "-o", "file", "--file", "", "--junit", "report.xml").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, "--junit requires -o junit")
-
-		outputs, err = bindTestFlags(t, "-o", "junit", "--junit", "", "--file", "out.log").Open(nil)
-		assert.Nil(t, outputs)
-		assert.EqualError(t, err, "--junit is required when -o junit is set")
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outputs, err := bindTestFlags(t, tc.args...).Open(nil)
+			if outputs != nil {
+				t.Errorf("Open(%v) outputs = %v, want nil", tc.args, outputs)
+			}
+			if err == nil || err.Error() != tc.wantErr {
+				t.Errorf("Open(%v) err = %v, want %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestOpenReportsInitErrorForUnwritablePath(t *testing.T) {
 	t.Parallel()
 	parent := filepath.Join(t.TempDir(), "regular-file")
-	require.NoError(t, os.WriteFile(parent, []byte("x"), 0o644))
+	if err := os.WriteFile(parent, []byte("x"), 0o644); err != nil {
+		t.Fatalf("Setup: write %q: %v", parent, err)
+	}
 
 	outputs, err := bindTestFlags(t, "-o", "file", "--file", filepath.Join(parent, "out.log")).Open(nil)
-	assert.Nil(t, outputs)
-	require.Error(t, err)
-	assert.True(t, strings.HasPrefix(err.Error(), "output errors:\n  file: init failed: "), err.Error())
-	assert.Contains(t, err.Error(), "not a directory")
+	if outputs != nil {
+		t.Errorf("Open() outputs = %v, want nil", outputs)
+	}
+	if err == nil {
+		t.Fatal("Open() returned nil error, want init error")
+	}
+	if wantPrefix := "output errors:\n  file: init failed: "; !strings.HasPrefix(err.Error(), wantPrefix) {
+		t.Errorf("Open() err = %q, want prefix %q", err.Error(), wantPrefix)
+	}
+	if !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("Open() err = %q, want substring %q", err.Error(), "not a directory")
+	}
 }
 
 // fakeAdapter fails on demand. Each error func gets the call number, from 1.
@@ -765,12 +995,21 @@ func TestOpenClosesStartedOutputsWhenOneFailsToStart(t *testing.T) {
 	builders := fakeBuilders(map[string]*fakeAdapter{outputFile: file, outputStdout: stdout, outputSummary: nil}, errors.New("bad writer"))
 
 	outputs, err := bindTestFlags(t, "-o", "stdout", "-o", "file", "-o", "summary").openWith(nil, builders)
-	assert.Nil(t, outputs)
-	assert.EqualError(t, err, "output errors:\n"+
-		"  file: close failed: flush prober.log: input/output error\n"+
-		"  summary: init failed: bad writer")
-	assert.True(t, stdout.closed)
-	assert.True(t, file.closed)
+	if outputs != nil {
+		t.Errorf("openWith() outputs = %v, want nil", outputs)
+	}
+	want := "output errors:\n" +
+		"  file: close failed: flush prober.log: input/output error\n" +
+		"  summary: init failed: bad writer"
+	if err == nil || err.Error() != want {
+		t.Errorf("openWith() err = %v, want %q", err, want)
+	}
+	if !stdout.closed {
+		t.Error("stdout.closed = false, want true")
+	}
+	if !file.closed {
+		t.Error("file.closed = false, want true")
+	}
 }
 
 func TestOutputsKeepPublishingWhenOneOutputFails(t *testing.T) {
@@ -780,16 +1019,27 @@ func TestOutputsKeepPublishingWhenOneOutputFails(t *testing.T) {
 	builders := fakeBuilders(map[string]*fakeAdapter{outputFile: file, outputStdout: stdout}, nil)
 
 	outputs, err := bindTestFlags(t, "-o", "file", "-o", "stdout").openWith(nil, builders)
-	require.NoError(t, err)
-	for _, url := range []string{"https://a.example.com", "https://b.example.com", "https://c.example.com"} {
-		outputs.Publish(prober.Result{URL: url})
+	if err != nil {
+		t.Fatalf("openWith() returned unexpected error: %v", err)
+	}
+	for _, rawURL := range []string{"https://a.example.com", "https://b.example.com", "https://c.example.com"} {
+		outputs.Publish(prober.Result{URL: rawURL})
 	}
 	err = outputs.Finish(prober.Summary{})
 
-	assert.EqualError(t, err, "output errors:\n  file: publish failed 3 times: write prober.log: no space left on device")
-	assert.Len(t, stdout.received, 3)
-	assert.True(t, file.closed)
-	assert.True(t, stdout.closed)
+	want := "output errors:\n  file: publish failed 3 times: write prober.log: no space left on device"
+	if err == nil || err.Error() != want {
+		t.Errorf("Finish() err = %v, want %q", err, want)
+	}
+	if got := len(stdout.received); got != 3 {
+		t.Errorf("len(stdout.received) = %d, want 3", got)
+	}
+	if !file.closed {
+		t.Error("file.closed = false, want true")
+	}
+	if !stdout.closed {
+		t.Error("stdout.closed = false, want true")
+	}
 }
 
 func TestOutputsReportFirstMessageOfRepeatedFailures(t *testing.T) {
@@ -797,28 +1047,44 @@ func TestOutputsReportFirstMessageOfRepeatedFailures(t *testing.T) {
 	statsd := &fakeAdapter{publishErr: func(n int) error {
 		return errors.New("send " + string(rune('0'+n)) + ": connection refused")
 	}}
-	builders := fakeBuilders(map[string]*fakeAdapter{outputStatsdDatadog: statsd}, nil)
+	builders := fakeBuilders(map[string]*fakeAdapter{outputStatsDDatadog: statsd}, nil)
 
 	outputs, err := bindTestFlags(t, "-o", "statsd-datadog").openWith(nil, builders)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("openWith() returned unexpected error: %v", err)
+	}
 	outputs.Publish(prober.Result{})
 	outputs.Publish(prober.Result{})
 
-	assert.EqualError(t, outputs.Finish(prober.Summary{}), "output errors:\n  statsd-datadog: publish failed 2 times: send 1: connection refused")
+	err = outputs.Finish(prober.Summary{})
+	want := "output errors:\n  statsd-datadog: publish failed 2 times: send 1: connection refused"
+	if err == nil || err.Error() != want {
+		t.Errorf("Finish() err = %v, want %q", err, want)
+	}
 }
 
 func TestOutputsReportSummaryFailureAndStillClose(t *testing.T) {
 	t.Parallel()
 	junit := &fakeAdapter{summaryErr: errors.New("write prober.xml: permission denied")}
 	summary := &fakeAdapter{}
-	builders := fakeBuilders(map[string]*fakeAdapter{outputJunit: junit, outputSummary: summary}, nil)
+	builders := fakeBuilders(map[string]*fakeAdapter{outputJUnit: junit, outputSummary: summary}, nil)
 
 	outputs, err := bindTestFlags(t, "-o", "junit", "-o", "summary").openWith(nil, builders)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("openWith() returned unexpected error: %v", err)
+	}
 
-	assert.EqualError(t, outputs.Finish(prober.Summary{}), "output errors:\n  junit: publish summary failed: write prober.xml: permission denied")
-	assert.True(t, junit.closed)
-	assert.True(t, summary.closed)
+	err = outputs.Finish(prober.Summary{})
+	want := "output errors:\n  junit: publish summary failed: write prober.xml: permission denied"
+	if err == nil || err.Error() != want {
+		t.Errorf("Finish() err = %v, want %q", err, want)
+	}
+	if !junit.closed {
+		t.Error("junit.closed = false, want true")
+	}
+	if !summary.closed {
+		t.Error("summary.closed = false, want true")
+	}
 }
 
 func TestOutputsCloseEveryOutputAfterACloseFails(t *testing.T) {
@@ -826,24 +1092,36 @@ func TestOutputsCloseEveryOutputAfterACloseFails(t *testing.T) {
 	file := &fakeAdapter{closeErr: errors.New("close prober.log: bad file descriptor")}
 	gcp := &fakeAdapter{closeErr: errors.New("statsd client already closed")}
 	stdout := &fakeAdapter{publishErr: func(int) error { return errors.New("broken pipe") }}
-	builders := fakeBuilders(map[string]*fakeAdapter{outputFile: file, outputStatsdGCP: gcp, outputStdout: stdout}, nil)
+	builders := fakeBuilders(map[string]*fakeAdapter{outputFile: file, outputStatsDGCP: gcp, outputStdout: stdout}, nil)
 
 	outputs, err := bindTestFlags(t, "-o", "file", "-o", "statsd-gcp", "-o", "stdout").openWith(nil, builders)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("openWith() returned unexpected error: %v", err)
+	}
 	outputs.Publish(prober.Result{})
 
-	assert.EqualError(t, outputs.Finish(prober.Summary{}), "output errors:\n"+
-		"  file: close failed: close prober.log: bad file descriptor\n"+
-		"  statsd-gcp: close failed: statsd client already closed\n"+
-		"  stdout: publish failed: broken pipe")
-	assert.True(t, file.closed)
-	assert.True(t, gcp.closed)
-	assert.True(t, stdout.closed)
+	err = outputs.Finish(prober.Summary{})
+	want := "output errors:\n" +
+		"  file: close failed: close prober.log: bad file descriptor\n" +
+		"  statsd-gcp: close failed: statsd client already closed\n" +
+		"  stdout: publish failed: broken pipe"
+	if err == nil || err.Error() != want {
+		t.Errorf("Finish() err = %v, want %q", err, want)
+	}
+	if !file.closed {
+		t.Error("file.closed = false, want true")
+	}
+	if !gcp.closed {
+		t.Error("gcp.closed = false, want true")
+	}
+	if !stdout.closed {
+		t.Error("stdout.closed = false, want true")
+	}
 }
 
 type parsedStatsDMetric struct {
-	value string
-	tags  []string
+	Value string
+	Tags  []string
 }
 
 func parseStatsDMetrics(t *testing.T, raw string) map[string]parsedStatsDMetric {
@@ -856,12 +1134,14 @@ func parseStatsDMetrics(t *testing.T, raw string) map[string]parsedStatsDMetric 
 		}
 		head, tagPart, hasTags := strings.Cut(line, "|#")
 		name, valAndType, ok := strings.Cut(head, ":")
-		require.True(t, ok, "malformed statsd line: %q", line)
+		if !ok {
+			t.Fatalf("Setup: malformed statsd line: %q", line)
+		}
 		var tags []string
 		if hasTags && tagPart != "" {
 			tags = strings.Split(tagPart, ",")
 		}
-		metrics[name] = parsedStatsDMetric{value: valAndType, tags: tags}
+		metrics[name] = parsedStatsDMetric{Value: valAndType, Tags: tags}
 	}
 	return metrics
 }
@@ -869,25 +1149,29 @@ func parseStatsDMetrics(t *testing.T, raw string) map[string]parsedStatsDMetric 
 func listenUDP(t *testing.T) (net.PacketConn, string) {
 	t.Helper()
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	if err != nil {
+		t.Fatalf("Setup: listen UDP: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() }) // test socket teardown
 	return conn, conn.LocalAddr().String()
 }
 
-func readDatagrams(t *testing.T, conn net.PacketConn, expected ...string) string {
+func readDatagrams(t *testing.T, conn net.PacketConn, want ...string) string {
 	t.Helper()
 	var got bytes.Buffer
 	buf := make([]byte, 65535)
 	deadline := time.Now().Add(2 * time.Second)
-	for len(expected) > 0 && !containsAll(got.String(), expected) {
-		require.NoError(t, conn.SetReadDeadline(deadline))
+	for len(want) > 0 && !containsAll(got.String(), want) {
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			t.Fatalf("Setup: set UDP read deadline: %v", err)
+		}
 		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
 				return got.String()
 			}
-			require.NoError(t, err)
+			t.Fatalf("Setup: read UDP datagram: %v", err)
 		}
 		got.Write(buf[:n])
 		got.WriteByte('\n')
@@ -895,14 +1179,16 @@ func readDatagrams(t *testing.T, conn net.PacketConn, expected ...string) string
 
 	// Drain any remaining queued packets with an immediate read deadline.
 	for {
-		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Millisecond)))
+		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Millisecond)); err != nil {
+			t.Fatalf("Setup: set UDP drain deadline: %v", err)
+		}
 		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
 			var netErr net.Error
 			if errors.As(err, &netErr) && netErr.Timeout() {
 				return got.String()
 			}
-			require.NoError(t, err)
+			t.Fatalf("Setup: drain UDP datagram: %v", err)
 		}
 		got.Write(buf[:n])
 		got.WriteByte('\n')

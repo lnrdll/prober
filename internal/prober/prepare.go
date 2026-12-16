@@ -1,3 +1,4 @@
+// Package prober prepares target manifests and executes HTTP(S) probes.
 package prober
 
 import (
@@ -73,7 +74,7 @@ type preparedTarget struct {
 // defaults, and compiles the assertions of every enabled target. Disabled
 // targets are checked structurally but their assertions are not compiled.
 func Prepare(path string) (Plan, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- user-supplied manifest path from CLI
 	if err != nil {
 		return Plan{}, fmt.Errorf("read config %q: %w", path, err)
 	}
@@ -138,14 +139,12 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 		method := target.Method
 		if method == "" {
 			method = http.MethodGet
-		} else {
-			upper := strings.ToUpper(method)
-			if upper != method {
-				return Plan{}, fmt.Errorf("target %q: method must be uppercase", target.Name)
-			}
-			if !validHTTPMethod(method) {
-				return Plan{}, fmt.Errorf("target %q: unsupported method %q", target.Name, target.Method)
-			}
+		}
+		if strings.ToUpper(method) != method {
+			return Plan{}, fmt.Errorf("target %q: method must be uppercase", target.Name)
+		}
+		if !validHTTPMethod(method) {
+			return Plan{}, fmt.Errorf("target %q: unsupported method %q", target.Name, target.Method)
 		}
 
 		if target.Timeout < 0 {
@@ -198,12 +197,11 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 	return plan, nil
 }
 
-func normalizeHeaders(targetName string, raw map[string]string) (http.Header, string, string, error) {
-	headers := make(http.Header, len(raw)+1)
+func normalizeHeaders(targetName string, raw map[string]string) (headers http.Header, hostOverride, serverName string, err error) {
+	headers = make(http.Header, len(raw)+1)
 	headers.Set("User-Agent", "prober")
 
 	seen := make(map[string]struct{}, len(raw))
-	var hostOverride, serverName string
 
 	for _, headerName := range slices.Sorted(maps.Keys(raw)) {
 		if strings.TrimSpace(headerName) == "" {
@@ -288,7 +286,7 @@ func validHeaderValue(value string) bool {
 	return true
 }
 
-func parseHostHeader(raw string) (string, bool, bool) {
+func parseHostHeader(raw string) (host string, isIP, ok bool) {
 	if raw == "" {
 		return "", false, false
 	}
@@ -304,10 +302,8 @@ func parseHostHeader(raw string) (string, bool, bool) {
 			return "", false, false
 		}
 		rest := raw[closeIdx+1:]
-		if rest != "" {
-			if !strings.HasPrefix(rest, ":") || !validPort(rest[1:]) {
-				return "", false, false
-			}
+		if rest != "" && (!strings.HasPrefix(rest, ":") || !validPort(rest[1:])) {
+			return "", false, false
 		}
 		return literal, true, true
 	}
@@ -331,7 +327,7 @@ func parseHostHeader(raw string) (string, bool, bool) {
 		return "", false, false
 	}
 
-	if addr, err := netip.ParseAddr(hostPart); err == nil {
+	if addr, err := netip.ParseAddr(hostPart); err == nil { // if NO error
 		if !addr.Is4() {
 			return "", false, false
 		}

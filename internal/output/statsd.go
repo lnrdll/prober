@@ -27,7 +27,7 @@ type statsdGauge struct {
 	tags  []string
 }
 
-func newStatsdPublisher(addr string, buildGauges func(prober.Result) []statsdGauge, options ...statsd.Option) (publisher, error) {
+func newStatsDPublisher(addr string, buildGauges func(prober.Result) []statsdGauge, options ...statsd.Option) (publisher, error) {
 	p := &statsdPublisher{buildGauges: buildGauges}
 	c, err := statsd.New(addr, append(options, statsd.WithErrorHandler(p.recordError))...)
 	if err != nil {
@@ -38,11 +38,11 @@ func newStatsdPublisher(addr string, buildGauges func(prober.Result) []statsdGau
 }
 
 func newDatadogPublisher(_ io.Writer, addr string) (publisher, error) {
-	return newStatsdPublisher(addr, datadogGauges, statsd.WithNamespace("custom_monitoring."))
+	return newStatsDPublisher(addr, datadogGauges, statsd.WithNamespace("custom_monitoring."))
 }
 
 func newGCPPublisher(_ io.Writer, addr string) (publisher, error) {
-	return newStatsdPublisher(addr, gcpGauges)
+	return newStatsDPublisher(addr, gcpGauges)
 }
 
 func (p *statsdPublisher) Publish(res prober.Result) error {
@@ -83,37 +83,37 @@ func statusGaugeValue(up bool) float64 {
 }
 
 func datadogGauges(res prober.Result) []statsdGauge {
-	tagsList := make([]string, 0, len(res.Tags)+1)
-	tagsList = append(tagsList, "url:"+res.URL)
+	tags := make([]string, 0, len(res.Tags)+1)
+	tags = append(tags, "url:"+res.URL)
 	for k, v := range res.Tags {
-		tagsList = append(tagsList, fmt.Sprintf("%s:%s", k, v))
+		tags = append(tags, k+":"+v)
 	}
 
 	gauges := []statsdGauge{
-		{name: "uptime_prober.status", value: statusGaugeValue(res.Up), tags: tagsList},
-		{name: "uptime_prober.latency_ms", value: float64(res.LatencyMS), tags: tagsList},
+		{name: "uptime_prober.status", value: statusGaugeValue(res.Up), tags: tags},
+		{name: "uptime_prober.latency_ms", value: float64(res.LatencyMS), tags: tags},
 	}
 	if res.SSLDaysLeft > 0 {
-		gauges = append(gauges, statsdGauge{name: "uptime_prober.ssl_days_left", value: float64(res.SSLDaysLeft), tags: tagsList})
+		gauges = append(gauges, statsdGauge{name: "uptime_prober.ssl_days_left", value: float64(res.SSLDaysLeft), tags: tags})
 	}
 	return gauges
 }
 
 func gcpGauges(res prober.Result) []statsdGauge {
-	metricNameStatus := "uptime_prober.status"
-	metricNameLatency := "uptime_prober.latency_ms"
+	statusMetric := "uptime_prober.status"
+	latencyMetric := "uptime_prober.latency_ms"
 
 	// Embed metadata labels into the metric name to match GCP Ops Agent processor regex rules.
-	envVal := res.Tags["environment"]
-	teamVal := res.Tags["team"]
-	if envVal != "" && teamVal != "" {
-		metricNameStatus = fmt.Sprintf("uptime_prober.status.env_%s.team_%s", envVal, teamVal)
-		metricNameLatency = fmt.Sprintf("uptime_prober.latency_ms.env_%s.team_%s", envVal, teamVal)
+	env := res.Tags["environment"]
+	team := res.Tags["team"]
+	if env != "" && team != "" {
+		statusMetric = fmt.Sprintf("uptime_prober.status.env_%s.team_%s", env, team)
+		latencyMetric = fmt.Sprintf("uptime_prober.latency_ms.env_%s.team_%s", env, team)
 	}
 
-	tagsList := []string{"url:" + res.URL}
+	tags := []string{"url:" + res.URL}
 	return []statsdGauge{
-		{name: metricNameStatus, value: statusGaugeValue(res.Up), tags: tagsList},
-		{name: metricNameLatency, value: float64(res.LatencyMS), tags: tagsList},
+		{name: statusMetric, value: statusGaugeValue(res.Up), tags: tags},
+		{name: latencyMetric, value: float64(res.LatencyMS), tags: tags},
 	}
 }

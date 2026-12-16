@@ -49,10 +49,10 @@ func newJUnitOutput(_ io.Writer, path string) (publisher, error) {
 	return &junitOutput{path: path}, nil
 }
 
-func (j *junitOutput) Publish(prober.Result) error { return nil }
+func (*junitOutput) Publish(prober.Result) error { return nil }
 
 func (j *junitOutput) PublishSummary(summary prober.Summary) error {
-	if err := os.MkdirAll(filepath.Dir(j.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(j.path), 0o750); err != nil {
 		return err
 	}
 
@@ -104,11 +104,11 @@ func (j *junitOutput) PublishSummary(summary prober.Summary) error {
 	}
 
 	data = append([]byte(xml.Header), append(data, '\n')...)
-	return os.WriteFile(j.path, data, 0o644)
+	return os.WriteFile(j.path, data, 0o600)
 }
 
 // Close returns nil: a failed write is reported once, by PublishSummary.
-func (j *junitOutput) Close() error { return nil }
+func (*junitOutput) Close() error { return nil }
 
 func formatJUnitDuration(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', 3, 64)
