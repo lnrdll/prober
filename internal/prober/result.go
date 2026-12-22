@@ -16,6 +16,7 @@ type Result struct {
 	SSLDNSNames     string
 	FailedAssertion string
 	Error           string
+	SkipReason      string
 	Body            string
 	Headers         map[string]string
 	Timestamp       time.Time

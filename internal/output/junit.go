@@ -71,7 +71,7 @@ func (j *junitOutput) PublishSummary(summary prober.Summary) error {
 			Name:      junitCaseName(res),
 			ClassName: "prober",
 			Time:      formatJUnitDuration(0),
-			Skipped:   &junitSkipped{Message: "target disabled"},
+			Skipped:   &junitSkipped{Message: junitSkipReason(res)},
 		})
 	}
 
@@ -148,4 +148,12 @@ func junitFailureType(res prober.Result) string {
 	}
 
 	return "assertion"
+}
+
+func junitSkipReason(res prober.Result) string {
+	if res.SkipReason != "" {
+		return res.SkipReason
+	}
+
+	return "target disabled"
 }

@@ -1653,17 +1653,19 @@ func TestRunnerStampsSkippedTargetsWithInjectedClock(t *testing.T) {
 		Duration: 30 * time.Millisecond,
 		SkippedResults: []Result{
 			{
-				Name:      "first-skip",
-				URL:       "http://example.com/first",
-				Method:    http.MethodPost,
-				Timestamp: base.Add(20 * time.Millisecond),
-				Tags:      map[string]string{"env": "prod"},
+				Name:       "first-skip",
+				URL:        "http://example.com/first",
+				Method:     http.MethodPost,
+				SkipReason: "target disabled",
+				Timestamp:  base.Add(20 * time.Millisecond),
+				Tags:       map[string]string{"env": "prod"},
 			},
 			{
-				Name:      "second-skip",
-				URL:       "http://example.com/second",
-				Method:    http.MethodGet,
-				Timestamp: base.Add(30 * time.Millisecond),
+				Name:       "second-skip",
+				URL:        "http://example.com/second",
+				Method:     http.MethodGet,
+				SkipReason: "target disabled",
+				Timestamp:  base.Add(30 * time.Millisecond),
 			},
 		},
 	}
@@ -1719,6 +1721,48 @@ func TestExecuteSummary(t *testing.T) {
 	}
 	if summary.Duration < 0 {
 		t.Errorf("summary.Duration = %v, want >= 0", summary.Duration)
+	}
+}
+
+func TestExecuteSetsSkipReasonForDisabledTargets(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	plan, err := Prepare(writeManifestFile(t, fmt.Sprintf(`targets:
+  - name: active
+    url: %s
+  - name: disabled-first
+    url: %s/first
+    disabled: true
+  - name: disabled-second
+    url: %s/second
+    method: POST
+    disabled: true
+`, server.URL, server.URL, server.URL)))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+
+	summary := Execute(t.Context(), plan, nil, WithoutStagger())
+	if len(summary.Results) != 1 {
+		t.Fatalf("len(summary.Results) = %d, want 1", len(summary.Results))
+	}
+	if !summary.Results[0].Up {
+		t.Errorf("Results[0].Up = false (error=%q), want true", summary.Results[0].Error)
+	}
+	if got := summary.Results[0].SkipReason; got != "" {
+		t.Errorf("Results[0].SkipReason = %q, want empty", got)
+	}
+	if len(summary.SkippedResults) != 2 {
+		t.Fatalf("len(summary.SkippedResults) = %d, want 2", len(summary.SkippedResults))
+	}
+	for i, res := range summary.SkippedResults {
+		if got, want := res.SkipReason, "target disabled"; got != want {
+			t.Errorf("SkippedResults[%d] (%s) SkipReason = %q, want %q", i, res.Name, got, want)
+		}
 	}
 }
 

@@ -104,11 +104,12 @@ func (r runner) execute(ctx context.Context, plan Plan, publish func(Result)) Su
 		summary.SkippedResults = make([]Result, len(plan.skipped))
 		for i, target := range plan.skipped {
 			summary.SkippedResults[i] = Result{
-				Name:      target.name,
-				URL:       target.url,
-				Method:    target.method,
-				Timestamp: now(),
-				Tags:      target.tags,
+				Name:       target.name,
+				URL:        target.url,
+				Method:     target.method,
+				SkipReason: "target disabled",
+				Timestamp:  now(),
+				Tags:       target.tags,
 			}
 		}
 	}

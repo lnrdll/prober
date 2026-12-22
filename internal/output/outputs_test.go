@@ -577,6 +577,51 @@ func TestOutputsWriteJUnitReport(t *testing.T) {
 	}
 }
 
+func TestOutputsWriteJUnitSkipReasons(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "report.xml")
+	outputs, err := bindTestFlags(t, "-o", "junit", "--junit", path).Open(nil)
+	if err != nil {
+		t.Fatalf("Open() returned unexpected error: %v", err)
+	}
+
+	ts := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	err = outputs.Finish(prober.Summary{
+		Total:    4,
+		Skipped:  4,
+		Duration: 250 * time.Millisecond,
+		SkippedResults: []prober.Result{
+			{Name: "disabled-explicit", URL: "https://a.example.com", SkipReason: "target disabled", Timestamp: ts},
+			{Name: "dep-failed", URL: "https://b.example.com", SkipReason: `dependency "create" failed`, Timestamp: ts},
+			{Name: "dep-skipped", URL: "https://c.example.com", SkipReason: `dependency "update" skipped`, Timestamp: ts},
+			{Name: "empty-reason", URL: "https://d.example.com", Timestamp: ts},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Finish() returned unexpected error: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) returned unexpected error: %v", path, err)
+	}
+
+	var got junitTestSuite
+	if err := xml.Unmarshal(data, &got); err != nil {
+		t.Fatalf("xml.Unmarshal returned unexpected error: %v", err)
+	}
+
+	want := []junitTestCase{
+		{Name: "disabled-explicit", ClassName: "prober", Time: "0.000", Skipped: &junitSkipped{Message: "target disabled"}},
+		{Name: "dep-failed", ClassName: "prober", Time: "0.000", Skipped: &junitSkipped{Message: `dependency "create" failed`}},
+		{Name: "dep-skipped", ClassName: "prober", Time: "0.000", Skipped: &junitSkipped{Message: `dependency "update" skipped`}},
+		{Name: "empty-reason", ClassName: "prober", Time: "0.000", Skipped: &junitSkipped{Message: "target disabled"}},
+	}
+	if diff := cmp.Diff(want, got.TestCases); diff != "" {
+		t.Errorf("JUnit skipped testcases mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestOutputsReportJUnitWriteFailureOnce(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
