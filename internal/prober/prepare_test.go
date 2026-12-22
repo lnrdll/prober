@@ -2,6 +2,7 @@ package prober
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -650,6 +651,186 @@ func TestPrepareValidationErrors(t *testing.T) {
 `,
 			wantErr: `validate config: target "api": invalid Host header ":8080"`,
 		},
+		{
+			name: "empty_dependency_name",
+			manifest: `targets:
+  - name: api
+    url: https://example.com
+    depends_on:
+      - ""
+`,
+			wantErr: `validate config: target "api": dependency name cannot be empty`,
+		},
+		{
+			name: "whitespace_dependency_name",
+			manifest: `targets:
+  - name: api
+    url: https://example.com
+    depends_on:
+      - "   "
+`,
+			wantErr: `validate config: target "api": dependency name cannot be empty`,
+		},
+		{
+			name: "self_dependency",
+			manifest: `targets:
+  - name: api
+    url: https://example.com
+    depends_on:
+      - api
+`,
+			wantErr: `validate config: target "api": cannot depend on itself`,
+		},
+		{
+			name: "duplicate_dependency",
+			manifest: `targets:
+  - name: auth
+    url: https://example.com
+  - name: api
+    url: https://example.com
+    depends_on:
+      - auth
+      - auth
+`,
+			wantErr: `validate config: target "api": duplicate dependency "auth"`,
+		},
+		{
+			name: "always_run_without_depends_on",
+			manifest: `targets:
+  - name: cleanup
+    url: https://example.com
+    always_run: true
+`,
+			wantErr: `validate config: target "cleanup": always_run requires depends_on`,
+		},
+		{
+			name: "always_run_with_empty_depends_on",
+			manifest: `targets:
+  - name: cleanup
+    url: https://example.com
+    depends_on: []
+    always_run: true
+`,
+			wantErr: `validate config: target "cleanup": always_run requires depends_on`,
+		},
+		{
+			name: "unknown_dependency",
+			manifest: `targets:
+  - name: api
+    url: https://example.com
+    depends_on:
+      - missing
+`,
+			wantErr: `validate config: target "api": unknown dependency "missing"`,
+		},
+		{
+			name: "unknown_dependency_with_whitespace",
+			manifest: `targets:
+  - name: auth
+    url: https://example.com
+  - name: api
+    url: https://example.com
+    depends_on:
+      - " auth "
+`,
+			wantErr: `validate config: target "api": unknown dependency " auth "`,
+		},
+		{
+			name: "two_node_cycle",
+			manifest: `targets:
+  - name: a
+    url: https://example.com
+    depends_on:
+      - b
+  - name: b
+    url: https://example.com
+    depends_on:
+      - a
+`,
+			wantErr: `validate config: dependency cycle: "a" -> "b" -> "a"`,
+		},
+		{
+			name: "multi_node_cycle",
+			manifest: `targets:
+  - name: a
+    url: https://example.com
+    depends_on:
+      - b
+  - name: b
+    url: https://example.com
+    depends_on:
+      - c
+  - name: c
+    url: https://example.com
+    depends_on:
+      - a
+`,
+			wantErr: `validate config: dependency cycle: "a" -> "b" -> "c" -> "a"`,
+		},
+		{
+			name: "cycle_with_non_cycle_prefix",
+			manifest: `targets:
+  - name: entry
+    url: https://example.com
+    depends_on:
+      - a
+  - name: a
+    url: https://example.com
+    depends_on:
+      - b
+  - name: b
+    url: https://example.com
+    depends_on:
+      - a
+`,
+			wantErr: `validate config: dependency cycle: "a" -> "b" -> "a"`,
+		},
+		{
+			name: "cycle_in_second_component",
+			manifest: `targets:
+  - name: root
+    url: https://example.com
+  - name: child
+    url: https://example.com
+    depends_on:
+      - root
+  - name: x
+    url: https://example.com
+    depends_on:
+      - y
+  - name: y
+    url: https://example.com
+    depends_on:
+      - x
+`,
+			wantErr: `validate config: dependency cycle: "x" -> "y" -> "x"`,
+		},
+		{
+			name: "enabled_depends_on_disabled",
+			manifest: `targets:
+  - name: auth
+    url: https://example.com
+    disabled: true
+  - name: api
+    url: https://example.com
+    depends_on:
+      - auth
+`,
+			wantErr: `validate config: target "api": cannot depend on disabled target "auth"`,
+		},
+		{
+			name: "enabled_depends_on_disabled_forward_reference",
+			manifest: `targets:
+  - name: api
+    url: https://example.com
+    depends_on:
+      - auth
+  - name: auth
+    url: https://example.com
+    disabled: true
+`,
+			wantErr: `validate config: target "api": cannot depend on disabled target "auth"`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -742,6 +923,105 @@ func TestPrepareValidatesDisabledTargets(t *testing.T) {
       HOST: example.com/bad
 `,
 			wantErr: `validate config: target "disabled": invalid Host header "example.com/bad"`,
+		},
+		{
+			name: "empty_dependency_name",
+			manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - ""
+`,
+			wantErr: `validate config: target "disabled": dependency name cannot be empty`,
+		},
+		{
+			name: "whitespace_dependency_name",
+			manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - "  \t "
+`,
+			wantErr: `validate config: target "disabled": dependency name cannot be empty`,
+		},
+		{
+			name: "self_dependency",
+			manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - disabled
+`,
+			wantErr: `validate config: target "disabled": cannot depend on itself`,
+		},
+		{
+			name: "duplicate_dependency",
+			manifest: `targets:
+  - name: upstream
+    url: http://example.com
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - upstream
+      - upstream
+`,
+			wantErr: `validate config: target "disabled": duplicate dependency "upstream"`,
+		},
+		{
+			name: "always_run_without_depends_on",
+			manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    always_run: true
+`,
+			wantErr: `validate config: target "disabled": always_run requires depends_on`,
+		},
+		{
+			name: "unknown_dependency",
+			manifest: `targets:
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - missing
+`,
+			wantErr: `validate config: target "disabled": unknown dependency "missing"`,
+		},
+		{
+			name: "disabled_target_cycle",
+			manifest: `targets:
+  - name: d1
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - d2
+  - name: d2
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - d1
+`,
+			wantErr: `validate config: dependency cycle: "d1" -> "d2" -> "d1"`,
+		},
+		{
+			name: "cycle_across_enabled_and_disabled_targets",
+			manifest: `targets:
+  - name: enabled
+    url: http://example.com
+    depends_on:
+      - disabled
+  - name: disabled
+    url: http://example.com
+    disabled: true
+    depends_on:
+      - enabled
+`,
+			wantErr: `validate config: dependency cycle: "enabled" -> "disabled" -> "enabled"`,
 		},
 	}
 
@@ -1082,4 +1362,272 @@ func TestPrepareAllowsNonBooleanAssertionOnDisabledTarget(t *testing.T) {
 	if _, err := Prepare(path); err != nil {
 		t.Errorf("Prepare() returned unexpected error: %v", err)
 	}
+}
+
+func TestPrepareAcceptsValidDependencyDAGs(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		manifest string
+	}{
+		{
+			name: "forward_reference",
+			manifest: `targets:
+  - name: update
+    url: https://example.com/update
+    depends_on:
+      - create
+  - name: create
+    url: https://example.com/create
+`,
+		},
+		{
+			name: "diamond_with_cleanup_target",
+			manifest: `targets:
+  - name: create
+    url: https://example.com/create
+    method: POST
+  - name: update-a
+    url: https://example.com/a
+    method: PUT
+    depends_on:
+      - create
+  - name: update-b
+    url: https://example.com/b
+    method: PUT
+    depends_on:
+      - create
+  - name: delete
+    url: https://example.com/delete
+    method: DELETE
+    depends_on:
+      - create
+      - update-a
+      - update-b
+    always_run: true
+`,
+		},
+		{
+			name: "disabled_depends_on_enabled",
+			manifest: `targets:
+  - name: disabled-forward
+    url: https://example.com/df
+    disabled: true
+    depends_on:
+      - active
+    assertions:
+      - status === 200
+  - name: active
+    url: https://example.com/active
+  - name: disabled-backward
+    url: https://example.com/db
+    disabled: true
+    depends_on:
+      - active
+`,
+		},
+		{
+			name: "disabled_depends_on_disabled_with_always_run",
+			manifest: `targets:
+  - name: disabled-cleanup
+    url: https://example.com/cleanup
+    disabled: true
+    depends_on:
+      - disabled-setup
+    always_run: true
+  - name: disabled-setup
+    url: https://example.com/setup
+    disabled: true
+`,
+		},
+		{
+			name: "explicit_always_run_false_without_depends_on",
+			manifest: `targets:
+  - name: standalone
+    url: https://example.com/health
+    always_run: false
+`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Prepare(writeManifestFile(t, tc.manifest)); err != nil {
+				t.Errorf("Prepare(%s) returned unexpected error: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestPrepareRejectsDependencyCyclesDeterministically(t *testing.T) {
+	t.Parallel()
+	path := writeManifestFile(t, `targets:
+  - name: first
+    url: https://example.com
+    depends_on:
+      - third
+      - second
+  - name: second
+    url: https://example.com
+    depends_on:
+      - first
+  - name: third
+    url: https://example.com
+    depends_on:
+      - fourth
+  - name: fourth
+    url: https://example.com
+    depends_on:
+      - third
+`)
+	want := `validate config: dependency cycle: "third" -> "fourth" -> "third"`
+	for i := range 50 {
+		_, err := Prepare(path)
+		if err == nil || err.Error() != want {
+			t.Fatalf("iteration %d: Prepare() err = %v, want %q", i, err, want)
+		}
+	}
+}
+
+func TestPrepareCycleRejectionMatchesReachability(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(133, 2026))
+
+	cyclicCount := 0
+	acyclicCount := 0
+
+	for trial := range 200 {
+		n := 2 + rng.IntN(11)
+		edges := make([][]int, n)
+
+		if trial%2 == 0 {
+			// General random directed graph without self-edges or duplicate edges.
+			edgePercent := 10 + rng.IntN(35)
+			for i := range n {
+				for j := range n {
+					if i == j {
+						continue
+					}
+					if rng.IntN(100) < edgePercent {
+						edges[i] = append(edges[i], j)
+					}
+				}
+				rng.Shuffle(len(edges[i]), func(a, b int) {
+					edges[i][a], edges[i][b] = edges[i][b], edges[i][a]
+				})
+			}
+		} else {
+			// Random DAG in shuffled manifest order to exercise forward references.
+			order := rng.Perm(n)
+			edgePercent := 15 + rng.IntN(50)
+			for pos := range n {
+				u := order[pos]
+				for prev := range pos {
+					v := order[prev]
+					if rng.IntN(100) < edgePercent {
+						edges[u] = append(edges[u], v)
+					}
+				}
+				rng.Shuffle(len(edges[u]), func(a, b int) {
+					edges[u][a], edges[u][b] = edges[u][b], edges[u][a]
+				})
+			}
+		}
+
+		// Mark some targets disabled only when no enabled target depends on them.
+		disabled := make([]bool, n)
+		for i := range n {
+			if rng.IntN(4) != 0 {
+				continue
+			}
+			referencedByEnabled := false
+			for u := range n {
+				if disabled[u] {
+					continue
+				}
+				for _, dep := range edges[u] {
+					if dep == i {
+						referencedByEnabled = true
+						break
+					}
+				}
+				if referencedByEnabled {
+					break
+				}
+			}
+			if !referencedByEnabled {
+				disabled[i] = true
+			}
+		}
+
+		var b strings.Builder
+		b.WriteString("targets:\n")
+		for i := range n {
+			fmt.Fprintf(&b, "  - name: t%d\n    url: https://example.com/%d\n", i, i)
+			if disabled[i] {
+				b.WriteString("    disabled: true\n")
+			}
+			if len(edges[i]) > 0 {
+				b.WriteString("    depends_on:\n")
+				for _, dep := range edges[i] {
+					fmt.Fprintf(&b, "      - t%d\n", dep)
+				}
+				if rng.IntN(3) == 0 {
+					b.WriteString("    always_run: true\n")
+				}
+			}
+		}
+
+		hasCycle := graphHasCycleByReachability(n, edges)
+		if hasCycle {
+			cyclicCount++
+		} else {
+			acyclicCount++
+		}
+
+		_, err := Prepare(writeManifestFile(t, b.String()))
+		if hasCycle {
+			wantPrefix := "validate config: dependency cycle: "
+			if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) {
+				t.Fatalf("trial %d (cyclic): Prepare() err = %v, want prefix %q\nmanifest:\n%s", trial, err, wantPrefix, b.String())
+			}
+		} else if err != nil {
+			t.Fatalf("trial %d (acyclic): Prepare() returned unexpected error: %v\nmanifest:\n%s", trial, err, b.String())
+		}
+	}
+
+	if cyclicCount == 0 || acyclicCount == 0 {
+		t.Fatalf("property test coverage degenerate: cyclic=%d acyclic=%d", cyclicCount, acyclicCount)
+	}
+}
+
+// graphHasCycleByReachability computes transitive closure via Floyd-Warshall
+// as an independent oracle for cycle detection.
+func graphHasCycleByReachability(n int, edges [][]int) bool {
+	reach := make([][]bool, n)
+	for i := range n {
+		reach[i] = make([]bool, n)
+		for _, dep := range edges[i] {
+			reach[i][dep] = true
+		}
+	}
+	for k := range n {
+		for i := range n {
+			if !reach[i][k] {
+				continue
+			}
+			for j := range n {
+				if reach[k][j] {
+					reach[i][j] = true
+				}
+			}
+		}
+	}
+	for i := range n {
+		if reach[i][i] {
+			return true
+		}
+	}
+	return false
 }

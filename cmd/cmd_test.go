@@ -507,6 +507,49 @@ func TestLintCmdValidConfig(t *testing.T) {
 	}
 }
 
+func TestLintCmdValidDependencyDAG(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "valid-dag.yaml")
+	manifest := `targets:
+  - name: update
+    url: http://example.com/update
+    method: PUT
+    depends_on:
+      - create
+  - name: create
+    url: http://example.com/create
+    method: POST
+  - name: delete
+    url: http://example.com/delete
+    method: DELETE
+    depends_on:
+      - create
+      - update
+    always_run: true
+  - name: disabled-after-enabled
+    url: http://example.com/d1
+    disabled: true
+    depends_on:
+      - create
+  - name: disabled-after-disabled
+    url: http://example.com/d2
+    disabled: true
+    depends_on:
+      - disabled-after-enabled
+`
+	if err := os.WriteFile(path, []byte(manifest), 0o644); err != nil {
+		t.Fatalf("Setup: write %q: %v", path, err)
+	}
+
+	out, err := executeRoot(t, "lint", "-c", path)
+	if err != nil {
+		t.Fatalf("prober lint returned unexpected error: %v", err)
+	}
+	if want := "Configuration schema and CEL expressions are valid.\n"; out != want {
+		t.Errorf("prober lint stdout = %q, want %q", out, want)
+	}
+}
+
 func TestLintCmdInvalidConfigPath(t *testing.T) {
 	t.Parallel()
 	_, err := executeRoot(t, "lint", "-c", filepath.Join(t.TempDir(), "missing.yaml"))
@@ -581,6 +624,61 @@ func TestRunAndLintRejectSameManifests(t *testing.T) {
 			name:        "disabled_target_malformed_header",
 			manifest:    "targets:\n  - name: test\n    url: " + server.URL + "\n    disabled: true\n    headers:\n      Host: \"example.com:65536\"\n",
 			wantPattern: `^validate config: target "test": invalid Host header "example\.com:65536"$`,
+		},
+		{
+			name:        "empty_dependency_name",
+			manifest:    "targets:\n  - name: test\n    url: " + server.URL + "\n    depends_on:\n      - \"\"\n",
+			wantPattern: `^validate config: target "test": dependency name cannot be empty$`,
+		},
+		{
+			name:        "whitespace_dependency_name",
+			manifest:    "targets:\n  - name: test\n    url: " + server.URL + "\n    depends_on:\n      - \"   \"\n",
+			wantPattern: `^validate config: target "test": dependency name cannot be empty$`,
+		},
+		{
+			name:        "duplicate_dependency",
+			manifest:    "targets:\n  - name: upstream\n    url: " + server.URL + "\n  - name: test\n    url: " + server.URL + "\n    depends_on:\n      - upstream\n      - upstream\n",
+			wantPattern: `^validate config: target "test": duplicate dependency "upstream"$`,
+		},
+		{
+			name:        "self_dependency",
+			manifest:    "targets:\n  - name: test\n    url: " + server.URL + "\n    depends_on:\n      - test\n",
+			wantPattern: `^validate config: target "test": cannot depend on itself$`,
+		},
+		{
+			name:        "unknown_dependency",
+			manifest:    "targets:\n  - name: test\n    url: " + server.URL + "\n    depends_on:\n      - missing\n",
+			wantPattern: `^validate config: target "test": unknown dependency "missing"$`,
+		},
+		{
+			name:        "two_node_cycle",
+			manifest:    "targets:\n  - name: a\n    url: " + server.URL + "\n    depends_on:\n      - b\n  - name: b\n    url: " + server.URL + "\n    depends_on:\n      - a\n",
+			wantPattern: `^validate config: dependency cycle: "a" -> "b" -> "a"$`,
+		},
+		{
+			name:        "multi_node_cycle",
+			manifest:    "targets:\n  - name: a\n    url: " + server.URL + "\n    depends_on:\n      - b\n  - name: b\n    url: " + server.URL + "\n    depends_on:\n      - c\n  - name: c\n    url: " + server.URL + "\n    depends_on:\n      - a\n",
+			wantPattern: `^validate config: dependency cycle: "a" -> "b" -> "c" -> "a"$`,
+		},
+		{
+			name:        "disabled_target_cycle",
+			manifest:    "targets:\n  - name: d1\n    url: " + server.URL + "\n    disabled: true\n    depends_on:\n      - d2\n  - name: d2\n    url: " + server.URL + "\n    disabled: true\n    depends_on:\n      - d1\n",
+			wantPattern: `^validate config: dependency cycle: "d1" -> "d2" -> "d1"$`,
+		},
+		{
+			name:        "cycle_across_enabled_and_disabled_targets",
+			manifest:    "targets:\n  - name: enabled\n    url: " + server.URL + "\n    depends_on:\n      - disabled\n  - name: disabled\n    url: " + server.URL + "\n    disabled: true\n    depends_on:\n      - enabled\n",
+			wantPattern: `^validate config: dependency cycle: "enabled" -> "disabled" -> "enabled"$`,
+		},
+		{
+			name:        "enabled_depends_on_disabled",
+			manifest:    "targets:\n  - name: upstream\n    url: " + server.URL + "\n    disabled: true\n  - name: test\n    url: " + server.URL + "\n    depends_on:\n      - upstream\n",
+			wantPattern: `^validate config: target "test": cannot depend on disabled target "upstream"$`,
+		},
+		{
+			name:        "always_run_without_depends_on",
+			manifest:    "targets:\n  - name: cleanup\n    url: " + server.URL + "\n    always_run: true\n",
+			wantPattern: `^validate config: target "cleanup": always_run requires depends_on$`,
 		},
 		{
 			name:        "invalid_cel",

@@ -35,6 +35,8 @@ type manifestTarget struct {
 	Body          string            `yaml:"body"`
 	Assertions    []string          `yaml:"assertions"`
 	Tags          map[string]string `yaml:"tags"`
+	DependsOn     []string          `yaml:"depends_on"`
+	AlwaysRun     bool              `yaml:"always_run"`
 }
 
 // Plan is the prepared form of a manifest's targets. Only Prepare builds one,
@@ -111,7 +113,7 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 		return Plan{}, fmt.Errorf("at least one target is required")
 	}
 
-	seenNames := make(map[string]struct{}, len(raw))
+	targetIndex := make(map[string]int, len(raw))
 	plan := Plan{
 		total:   len(raw),
 		enabled: make([]preparedTarget, 0, len(raw)),
@@ -120,10 +122,10 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 		if strings.TrimSpace(target.Name) == "" {
 			return Plan{}, fmt.Errorf("target %d: name is required", i)
 		}
-		if _, ok := seenNames[target.Name]; ok {
+		if _, ok := targetIndex[target.Name]; ok {
 			return Plan{}, fmt.Errorf("target %q: duplicate name", target.Name)
 		}
-		seenNames[target.Name] = struct{}{}
+		targetIndex[target.Name] = i
 
 		if strings.TrimSpace(target.URL) == "" {
 			return Plan{}, fmt.Errorf("target %q: url is required", target.Name)
@@ -164,6 +166,10 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 			return Plan{}, err
 		}
 
+		if err := validateTargetDependencies(target); err != nil {
+			return Plan{}, err
+		}
+
 		if target.Disabled {
 			plan.skipped = append(plan.skipped, skippedTarget{
 				name:   target.Name,
@@ -194,7 +200,107 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 		})
 	}
 
+	if err := validateDependencyGraph(raw, targetIndex); err != nil {
+		return Plan{}, err
+	}
+
 	return plan, nil
+}
+
+func validateDependencyGraph(raw []manifestTarget, targetIndex map[string]int) error {
+	deps := make([][]int, len(raw))
+	for i, target := range raw {
+		if len(target.DependsOn) == 0 {
+			continue
+		}
+		deps[i] = make([]int, len(target.DependsOn))
+		for j, dep := range target.DependsOn {
+			depIdx, ok := targetIndex[dep]
+			if !ok {
+				return fmt.Errorf("target %q: unknown dependency %q", target.Name, dep)
+			}
+			deps[i][j] = depIdx
+		}
+	}
+
+	const (
+		unvisited uint8 = iota
+		visiting
+		visited
+	)
+	state := make([]uint8, len(raw))
+	stack := make([]int, 0, len(raw))
+	stackPos := make([]int, len(raw))
+
+	var visit func(int) error
+	visit = func(u int) error {
+		state[u] = visiting
+		stackPos[u] = len(stack)
+		stack = append(stack, u)
+
+		for _, dep := range deps[u] {
+			switch state[dep] {
+			case visiting:
+				cycle := make([]string, 0, len(stack)-stackPos[dep]+1)
+				for _, idx := range stack[stackPos[dep]:] {
+					cycle = append(cycle, strconv.Quote(raw[idx].Name))
+				}
+				cycle = append(cycle, strconv.Quote(raw[dep].Name))
+				return fmt.Errorf("dependency cycle: %s", strings.Join(cycle, " -> "))
+			case unvisited:
+				if err := visit(dep); err != nil {
+					return err
+				}
+			}
+		}
+
+		stack = stack[:len(stack)-1]
+		state[u] = visited
+		return nil
+	}
+
+	for i := range raw {
+		if state[i] == unvisited {
+			if err := visit(i); err != nil {
+				return err
+			}
+		}
+	}
+
+	for i, target := range raw {
+		if target.Disabled {
+			continue
+		}
+		for _, depIdx := range deps[i] {
+			if raw[depIdx].Disabled {
+				return fmt.Errorf("target %q: cannot depend on disabled target %q", target.Name, raw[depIdx].Name)
+			}
+		}
+	}
+
+	return nil
+}
+
+func validateTargetDependencies(target manifestTarget) error {
+	if target.AlwaysRun && len(target.DependsOn) == 0 {
+		return fmt.Errorf("target %q: always_run requires depends_on", target.Name)
+	}
+
+	seen := make(map[string]struct{}, len(target.DependsOn))
+	for _, dep := range target.DependsOn {
+		if strings.TrimSpace(dep) == "" {
+			return fmt.Errorf("target %q: dependency name cannot be empty", target.Name)
+		}
+		if dep == target.Name {
+			return fmt.Errorf("target %q: cannot depend on itself", target.Name)
+		}
+		if _, exists := seen[dep]; exists {
+			return fmt.Errorf("target %q: duplicate dependency %q", target.Name, dep)
+		}
+		seen[dep] = struct{}{}
+	}
+
+	return nil
 }
 
 func normalizeHeaders(targetName string, raw map[string]string) (headers http.Header, hostOverride, serverName string, err error) {
