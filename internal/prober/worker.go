@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -130,43 +131,137 @@ func (r runner) execute(ctx context.Context, plan Plan, publish func(Result)) Su
 		workers = len(plan.enabled)
 	}
 
-	jobs := make(chan preparedTarget, len(plan.enabled))
-	for _, target := range plan.enabled {
-		jobs <- target
+	type jobResult struct {
+		index  int
+		result Result
 	}
-	close(jobs)
 
-	results := make(chan Result, len(plan.enabled))
+	n := len(plan.enabled)
+	dependents := make([][]int, n)
+	remaining := make([]int, n)
+	outcomes := make([]targetOutcome, n)
+	ready := make([]int, 0, n)
+	for i, target := range plan.enabled {
+		remaining[i] = len(target.dependsOn)
+		if remaining[i] == 0 {
+			ready = append(ready, i)
+		}
+		for _, dep := range target.dependsOn {
+			dependents[dep] = append(dependents[dep], i)
+		}
+	}
+
+	settle := func(startIdx int, startOutcome targetOutcome) {
+		queue := []int{startIdx}
+		outcomes[startIdx] = startOutcome
+		for len(queue) > 0 {
+			curr := queue[0]
+			queue = queue[1:]
+			for _, depOf := range dependents[curr] {
+				remaining[depOf]--
+				if remaining[depOf] > 0 {
+					continue
+				}
+				target := plan.enabled[depOf]
+				if target.alwaysRun {
+					ready = append(ready, depOf)
+					continue
+				}
+				if reason, skip := skipReasonFor(plan.enabled, target.dependsOn, outcomes); skip {
+					outcomes[depOf] = outcomeSkipped
+					summary.Skipped++
+					summary.SkippedResults = append(summary.SkippedResults, Result{
+						Name:       target.name,
+						URL:        target.url,
+						Method:     target.method,
+						SkipReason: reason,
+						Timestamp:  now(),
+						Tags:       target.tags,
+					})
+					queue = append(queue, depOf)
+					continue
+				}
+				ready = append(ready, depOf)
+			}
+		}
+	}
+
+	dispatch := make(chan int)
+	results := make(chan jobResult, workers)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for t := range jobs {
-				results <- runTarget(ctx, t, clients[t.clientKey], now, jitter)
+			for idx := range dispatch {
+				target := plan.enabled[idx]
+				results <- jobResult{
+					index:  idx,
+					result: runTarget(ctx, target, clients[target.clientKey], now, jitter),
+				}
 			}
 		}()
 	}
 
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	for res := range results {
-		summary.Results = append(summary.Results, res)
-		if res.Up {
-			summary.Passed++
-		} else {
-			summary.Failed++
+	inFlight := 0
+	for len(ready) > 0 || inFlight > 0 {
+		var (
+			sendCh chan<- int
+			next   int
+		)
+		if len(ready) > 0 && inFlight < workers {
+			sendCh = dispatch
+			next = ready[0]
 		}
-		if publish != nil {
-			publish(res)
+
+		select {
+		case sendCh <- next:
+			ready = ready[1:]
+			inFlight++
+		case completed := <-results:
+			inFlight--
+			res := completed.result
+			summary.Results = append(summary.Results, res)
+			outcome := outcomeFailed
+			if res.Up {
+				summary.Passed++
+				outcome = outcomePassed
+			} else {
+				summary.Failed++
+			}
+			if publish != nil {
+				publish(res)
+			}
+			settle(completed.index, outcome)
 		}
 	}
 
+	close(dispatch)
+	wg.Wait()
+
 	summary.Duration = now().Sub(start)
 	return summary
+}
+
+type targetOutcome uint8
+
+const (
+	_ targetOutcome = iota
+	outcomePassed
+	outcomeFailed
+	outcomeSkipped
+)
+
+func skipReasonFor(targets []preparedTarget, dependsOn []int, outcomes []targetOutcome) (string, bool) {
+	for _, depIdx := range dependsOn {
+		switch outcomes[depIdx] {
+		case outcomeFailed:
+			return fmt.Sprintf("dependency %q failed", targets[depIdx].name), true
+		case outcomeSkipped:
+			return fmt.Sprintf("dependency %q skipped", targets[depIdx].name), true
+		}
+	}
+	return "", false
 }
 
 type clientKey struct {
@@ -331,7 +426,13 @@ func noRedirect(*http.Request, []*http.Request) error {
 }
 
 func runTarget(ctx context.Context, t preparedTarget, client *http.Client, now func() time.Time, jitter func() time.Duration) Result {
-	if err := sleepContext(ctx, jitter()); err != nil {
+	var err error
+	if len(t.dependsOn) == 0 {
+		err = sleepContext(ctx, jitter())
+	} else {
+		err = ctx.Err()
+	}
+	if err != nil {
 		return Result{
 			Name:      t.name,
 			URL:       t.url,

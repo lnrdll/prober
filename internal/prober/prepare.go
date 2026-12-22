@@ -56,7 +56,8 @@ type skippedTarget struct {
 }
 
 // preparedTarget is a normalized enabled target with precomputed request
-// headers, Host override, transport client key, and compiled assertions.
+// headers, Host override, transport client key, resolved dependencies, and
+// compiled assertions.
 type preparedTarget struct {
 	name       string
 	url        string
@@ -70,6 +71,8 @@ type preparedTarget struct {
 	body       string
 	tags       map[string]string
 	assertions assertionSet
+	dependsOn  []int
+	alwaysRun  bool
 }
 
 // Prepare loads the manifest at path, checks its structure, applies target
@@ -114,6 +117,7 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 	}
 
 	targetIndex := make(map[string]int, len(raw))
+	enabledIndex := make(map[string]int, len(raw))
 	plan := Plan{
 		total:   len(raw),
 		enabled: make([]preparedTarget, 0, len(raw)),
@@ -185,6 +189,7 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 			key.serverName = hostServerName
 		}
 
+		enabledIndex[target.Name] = len(plan.enabled)
 		plan.enabled = append(plan.enabled, preparedTarget{
 			name:      target.Name,
 			url:       target.URL,
@@ -197,11 +202,27 @@ func normalizeTargets(raw []manifestTarget) (Plan, error) {
 			clientKey: key,
 			body:      target.Body,
 			tags:      target.Tags,
+			alwaysRun: target.AlwaysRun,
 		})
 	}
 
 	if err := validateDependencyGraph(raw, targetIndex); err != nil {
 		return Plan{}, err
+	}
+
+	enabledIdx := 0
+	for _, target := range raw {
+		if target.Disabled {
+			continue
+		}
+		if len(target.DependsOn) > 0 {
+			deps := make([]int, len(target.DependsOn))
+			for j, dep := range target.DependsOn {
+				deps[j] = enabledIndex[dep]
+			}
+			plan.enabled[enabledIdx].dependsOn = deps
+		}
+		enabledIdx++
 	}
 
 	return plan, nil

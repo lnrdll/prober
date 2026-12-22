@@ -2,7 +2,10 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -733,4 +737,391 @@ func TestRunAndLintRejectSameManifests(t *testing.T) {
 	if got := requests.Load(); got != 0 {
 		t.Errorf("target server received %d requests, want 0", got)
 	}
+}
+
+func TestRunCmdDependencyLifecycle(t *testing.T) {
+	t.Parallel()
+
+	type xmlSkipped struct {
+		Message string `xml:"message,attr"`
+	}
+	type xmlFailure struct {
+		Message string `xml:"message,attr"`
+	}
+	type xmlTestCase struct {
+		Name    string      `xml:"name,attr"`
+		Failure *xmlFailure `xml:"failure"`
+		Skipped *xmlSkipped `xml:"skipped"`
+	}
+	type xmlTestSuite struct {
+		Tests     int           `xml:"tests,attr"`
+		Failures  int           `xml:"failures,attr"`
+		Skipped   int           `xml:"skipped,attr"`
+		TestCases []xmlTestCase `xml:"testcase"`
+	}
+
+	parseStreamedURLs := func(t *testing.T, raw string) []string {
+		t.Helper()
+		var urls []string
+		for line := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
+			if !strings.HasPrefix(line, "{") {
+				continue
+			}
+			var entry struct {
+				URL string `json:"url"`
+			}
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatalf("parse JSON log line %q: %v", line, err)
+			}
+			urls = append(urls, entry.URL)
+		}
+		return urls
+	}
+
+	readJUnit := func(t *testing.T, path string) xmlTestSuite {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q): %v", path, err)
+		}
+		var suite xmlTestSuite
+		if err := xml.Unmarshal(data, &suite); err != nil {
+			t.Fatalf("xml.Unmarshal(%q): %v\ncontent:\n%s", path, err, data)
+		}
+		return suite
+	}
+
+	t.Run("happy_path", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			exists   bool
+			updated  bool
+			sequence []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/items":
+				sequence = append(sequence, r.Method)
+				switch r.Method {
+				case http.MethodPost:
+					exists = true
+					w.WriteHeader(http.StatusCreated)
+				case http.MethodPut:
+					if !exists {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					updated = true
+					w.WriteHeader(http.StatusOK)
+				case http.MethodDelete:
+					if !exists || !updated {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					exists = false
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "targets.yaml")
+		manifest := fmt.Sprintf(`targets:
+  - name: delete
+    url: %s/items
+    method: DELETE
+    depends_on:
+      - create
+      - update
+    always_run: true
+    assertions:
+      - status == 204
+  - name: update
+    url: %s/items
+    method: PUT
+    depends_on:
+      - create
+    assertions:
+      - status == 200
+  - name: create
+    url: %s/items
+    method: POST
+    assertions:
+      - status == 201
+  - name: health
+    url: %s/health
+  - name: disabled-check
+    url: %s/disabled
+    disabled: true
+`, server.URL, server.URL, server.URL, server.URL, server.URL)
+		if err := os.WriteFile(manifestPath, []byte(manifest), 0o644); err != nil {
+			t.Fatalf("Setup: write manifest: %v", err)
+		}
+
+		junitPath := filepath.Join(dir, "report.xml")
+		logPath := filepath.Join(dir, "prober.log")
+		out, err := executeRoot(t, "run", "-c", manifestPath, "--fail-on-target-failure",
+			"-o", "summary", "-o", "junit", "--junit", junitPath, "-o", "stdout", "-o", "file", "--file", logPath)
+		if err != nil {
+			t.Fatalf("prober run returned unexpected error: %v\nstdout:\n%s", err, out)
+		}
+
+		if diff := cmp.Diff([]string{http.MethodPost, http.MethodPut, http.MethodDelete}, sequence); diff != "" {
+			t.Errorf("lifecycle method sequence mismatch (-want +got):\n%s", diff)
+		}
+		if exists {
+			t.Error("resource still exists after DELETE cleanup, want removed")
+		}
+		if want := "Summary: total=5 passed=4 failed=0 skipped=1"; !strings.Contains(out, want) {
+			t.Errorf("stdout = %q, want substring %q", out, want)
+		}
+
+		logData, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q): %v", logPath, err)
+		}
+		if got := len(parseStreamedURLs(t, out)); got != 4 {
+			t.Errorf("stdout streamed probe count = %d, want 4", got)
+		}
+		if got := len(parseStreamedURLs(t, string(logData))); got != 4 {
+			t.Errorf("file streamed probe count = %d, want 4", got)
+		}
+		if strings.Contains(string(logData), "/disabled") {
+			t.Errorf("file stream unexpectedly contains disabled target: %s", logData)
+		}
+
+		suite := readJUnit(t, junitPath)
+		if suite.Tests != 5 || suite.Failures != 0 || suite.Skipped != 1 {
+			t.Fatalf("JUnit counts (tests, failures, skipped) = (%d, %d, %d), want (5, 0, 1)",
+				suite.Tests, suite.Failures, suite.Skipped)
+		}
+		for _, tc := range suite.TestCases {
+			if tc.Name == "disabled-check" {
+				if tc.Skipped == nil || tc.Skipped.Message != "target disabled" {
+					t.Errorf("disabled-check skipped = %+v, want message %q", tc.Skipped, "target disabled")
+				}
+			}
+		}
+	})
+
+	t.Run("create_failure_skips_dependents_and_runs_cleanup", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			sequence []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			sequence = append(sequence, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+
+			switch r.URL.Path {
+			case "/create":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "/delete":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Errorf("unexpected request to skipped target %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "targets.yaml")
+		manifest := fmt.Sprintf(`targets:
+  - name: disabled-check
+    url: %s/disabled
+    disabled: true
+  - name: create
+    url: %s/create
+    method: POST
+    assertions:
+      - status == 201
+  - name: update
+    url: %s/update
+    method: PUT
+    depends_on:
+      - create
+  - name: verify
+    url: %s/verify
+    method: GET
+    depends_on:
+      - update
+  - name: delete
+    url: %s/delete
+    method: DELETE
+    depends_on:
+      - create
+      - update
+      - verify
+    always_run: true
+    assertions:
+      - status == 204
+`, server.URL, server.URL, server.URL, server.URL, server.URL)
+		if err := os.WriteFile(manifestPath, []byte(manifest), 0o644); err != nil {
+			t.Fatalf("Setup: write manifest: %v", err)
+		}
+
+		junitPath := filepath.Join(dir, "report.xml")
+		logPath := filepath.Join(dir, "prober.log")
+		out, err := executeRoot(t, "run", "-c", manifestPath, "--fail-on-target-failure",
+			"-o", "summary", "-o", "junit", "--junit", junitPath, "-o", "stdout", "-o", "file", "--file", logPath)
+		if err == nil || !strings.Contains(err.Error(), "1 target(s) failed") {
+			t.Fatalf("prober run err = %v, want substring %q", err, "1 target(s) failed")
+		}
+
+		if diff := cmp.Diff([]string{"POST /create", "DELETE /delete"}, sequence); diff != "" {
+			t.Errorf("request sequence mismatch (-want +got):\n%s", diff)
+		}
+		if want := "Summary: total=5 passed=1 failed=1 skipped=3"; !strings.Contains(out, want) {
+			t.Errorf("stdout = %q, want substring %q", out, want)
+		}
+
+		logData, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q): %v", logPath, err)
+		}
+		wantStreamed := []string{server.URL + "/create", server.URL + "/delete"}
+		if diff := cmp.Diff(wantStreamed, parseStreamedURLs(t, out)); diff != "" {
+			t.Errorf("stdout streamed URLs mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(wantStreamed, parseStreamedURLs(t, string(logData))); diff != "" {
+			t.Errorf("file streamed URLs mismatch (-want +got):\n%s", diff)
+		}
+
+		suite := readJUnit(t, junitPath)
+		if suite.Tests != 5 || suite.Failures != 1 || suite.Skipped != 3 {
+			t.Fatalf("JUnit counts (tests, failures, skipped) = (%d, %d, %d), want (5, 1, 3)",
+				suite.Tests, suite.Failures, suite.Skipped)
+		}
+		skipMessages := make(map[string]string)
+		for _, tc := range suite.TestCases {
+			if tc.Skipped != nil {
+				skipMessages[tc.Name] = tc.Skipped.Message
+			}
+		}
+		wantSkipMessages := map[string]string{
+			"disabled-check": "target disabled",
+			"update":         `dependency "create" failed`,
+			"verify":         `dependency "update" skipped`,
+		}
+		if diff := cmp.Diff(wantSkipMessages, skipMessages); diff != "" {
+			t.Errorf("JUnit skip messages mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("update_failure_still_cleans_up_created_resource", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			exists   bool
+			sequence []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			sequence = append(sequence, r.Method+" "+r.URL.Path)
+			switch r.Method {
+			case http.MethodPost:
+				exists = true
+				w.WriteHeader(http.StatusCreated)
+			case http.MethodPut:
+				w.WriteHeader(http.StatusInternalServerError)
+			case http.MethodDelete:
+				if !exists {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				exists = false
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "targets.yaml")
+		manifest := fmt.Sprintf(`targets:
+  - name: create
+    url: %s/items
+    method: POST
+    assertions:
+      - status == 201
+  - name: update
+    url: %s/items
+    method: PUT
+    depends_on:
+      - create
+    assertions:
+      - status == 200
+  - name: verify
+    url: %s/verify
+    method: GET
+    depends_on:
+      - update
+  - name: delete
+    url: %s/items
+    method: DELETE
+    depends_on:
+      - create
+      - update
+    always_run: true
+    assertions:
+      - status == 204
+`, server.URL, server.URL, server.URL, server.URL)
+		if err := os.WriteFile(manifestPath, []byte(manifest), 0o644); err != nil {
+			t.Fatalf("Setup: write manifest: %v", err)
+		}
+
+		junitPath := filepath.Join(dir, "report.xml")
+		logPath := filepath.Join(dir, "prober.log")
+		out, err := executeRoot(t, "run", "-c", manifestPath, "--fail-on-target-failure",
+			"-o", "summary", "-o", "junit", "--junit", junitPath, "-o", "file", "--file", logPath)
+		if err == nil || !strings.Contains(err.Error(), "1 target(s) failed") {
+			t.Fatalf("prober run err = %v, want substring %q", err, "1 target(s) failed")
+		}
+		if exists {
+			t.Error("created resource was not cleaned up by always_run DELETE target")
+		}
+		if diff := cmp.Diff([]string{"POST /items", "PUT /items", "DELETE /items"}, sequence); diff != "" {
+			t.Errorf("request sequence mismatch (-want +got):\n%s", diff)
+		}
+		if want := "Summary: total=4 passed=2 failed=1 skipped=1"; !strings.Contains(out, want) {
+			t.Errorf("stdout = %q, want substring %q", out, want)
+		}
+
+		logData, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q): %v", logPath, err)
+		}
+		if got := len(parseStreamedURLs(t, string(logData))); got != 3 {
+			t.Errorf("file streamed probe count = %d, want 3", got)
+		}
+
+		suite := readJUnit(t, junitPath)
+		if suite.Tests != 4 || suite.Failures != 1 || suite.Skipped != 1 {
+			t.Fatalf("JUnit counts (tests, failures, skipped) = (%d, %d, %d), want (4, 1, 1)",
+				suite.Tests, suite.Failures, suite.Skipped)
+		}
+		for _, tc := range suite.TestCases {
+			if tc.Name == "verify" {
+				if tc.Skipped == nil || tc.Skipped.Message != `dependency "update" failed` {
+					t.Errorf("verify skipped = %+v, want message %q", tc.Skipped, `dependency "update" failed`)
+				}
+			}
+		}
+	})
 }

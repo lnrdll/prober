@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1823,3 +1824,1149 @@ type failingReadCloser struct {
 
 func (f failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
 func (failingReadCloser) Close() error               { return nil }
+
+func TestExecuteOrdersLinearDependencyChain(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu     sync.Mutex
+		events []string
+	)
+	record := func(event string) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}
+
+	r := runner{
+		jitter: zeroJitter,
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			step := strings.TrimPrefix(req.URL.Path, "/")
+			record("start:" + step)
+			record("end:" + step)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		},
+	}
+
+	// Declare targets in reverse dependency order to exercise forward references.
+	plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: delete
+    url: http://example.com/delete
+    method: DELETE
+    depends_on:
+      - update
+  - name: update
+    url: http://example.com/update
+    method: PUT
+    depends_on:
+      - create
+  - name: create
+    url: http://example.com/create
+    method: POST
+`))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+
+	summary := r.execute(t.Context(), plan, nil)
+	if summary.Total != 3 || summary.Passed != 3 || summary.Failed != 0 || summary.Skipped != 0 {
+		t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (3, 3, 0, 0)",
+			summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+	}
+
+	wantEvents := []string{
+		"start:create", "end:create",
+		"start:update", "end:update",
+		"start:delete", "end:delete",
+	}
+	if diff := cmp.Diff(wantEvents, events); diff != "" {
+		t.Errorf("execution order mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecuteParallelFanOutAndFanIn(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu             sync.Mutex
+		started, ended = make(map[string]int), make(map[string]int)
+		seq            int
+	)
+	branchEntered := make(chan struct{}, 2)
+	releaseBranches := make(chan struct{})
+
+	r := runner{
+		jitter:         zeroJitter,
+		maxConcurrency: 2,
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			name := strings.TrimPrefix(req.URL.Path, "/")
+			mu.Lock()
+			seq++
+			started[name] = seq
+			mu.Unlock()
+
+			if name == "branch-a" || name == "branch-b" {
+				branchEntered <- struct{}{}
+				<-releaseBranches
+			}
+
+			mu.Lock()
+			seq++
+			ended[name] = seq
+			mu.Unlock()
+
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		},
+	}
+
+	plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: join
+    url: http://example.com/join
+    depends_on:
+      - branch-a
+      - branch-b
+  - name: branch-a
+    url: http://example.com/branch-a
+    depends_on:
+      - root
+  - name: branch-b
+    url: http://example.com/branch-b
+    depends_on:
+      - root
+  - name: root
+    url: http://example.com/root
+`))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+
+	done := make(chan Summary, 1)
+	go func() {
+		done <- r.execute(t.Context(), plan, nil)
+	}()
+
+	// Both fan-out branches must enter concurrently before releaseBranches closes.
+	<-branchEntered
+	<-branchEntered
+	close(releaseBranches)
+
+	summary := <-done
+	if summary.Total != 4 || summary.Passed != 4 || summary.Failed != 0 || summary.Skipped != 0 {
+		t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (4, 4, 0, 0)",
+			summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+	}
+	if started["branch-a"] <= ended["root"] || started["branch-b"] <= ended["root"] {
+		t.Errorf("branches started before root finished: ended[root]=%d started[branch-a]=%d started[branch-b]=%d",
+			ended["root"], started["branch-a"], started["branch-b"])
+	}
+	if started["join"] <= ended["branch-a"] || started["join"] <= ended["branch-b"] {
+		t.Errorf("join started before both branches finished: ended[branch-a]=%d ended[branch-b]=%d started[join]=%d",
+			ended["branch-a"], ended["branch-b"], started["join"])
+	}
+}
+
+func TestExecuteLowMaxConcurrencyDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+
+	for _, maxConcurrency := range []int{1, 2} {
+		t.Run(fmt.Sprintf("maxConcurrency_%d", maxConcurrency), func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu    sync.Mutex
+				order []string
+			)
+			r := runner{
+				jitter:         zeroJitter,
+				maxConcurrency: maxConcurrency,
+				roundTrip: func(req *http.Request) (*http.Response, error) {
+					name := strings.TrimPrefix(req.URL.Path, "/")
+					mu.Lock()
+					order = append(order, name)
+					mu.Unlock()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				},
+			}
+
+			// List dependents before roots so a naive worker queue would deadlock.
+			plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: step-4
+    url: http://example.com/step-4
+    depends_on:
+      - step-3
+      - step-2
+  - name: step-3
+    url: http://example.com/step-3
+    depends_on:
+      - step-1
+  - name: step-2
+    url: http://example.com/step-2
+    depends_on:
+      - step-1
+  - name: step-1
+    url: http://example.com/step-1
+  - name: independent
+    url: http://example.com/independent
+`))
+			if err != nil {
+				t.Fatalf("Setup: Prepare(): %v", err)
+			}
+
+			summary := r.execute(t.Context(), plan, nil)
+			if summary.Total != 5 || summary.Passed != 5 || summary.Failed != 0 || summary.Skipped != 0 {
+				t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (5, 5, 0, 0)",
+					summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+			}
+
+			pos := make(map[string]int, len(order))
+			for i, name := range order {
+				pos[name] = i
+			}
+			if pos["step-1"] >= pos["step-2"] || pos["step-1"] >= pos["step-3"] {
+				t.Errorf("step-1 did not run before step-2 and step-3: order=%v", order)
+			}
+			if pos["step-2"] >= pos["step-4"] || pos["step-3"] >= pos["step-4"] {
+				t.Errorf("step-2 and step-3 did not run before step-4: order=%v", order)
+			}
+		})
+	}
+}
+
+func TestExecuteSkipsDependentsOnUpstreamFailureAndSkip(t *testing.T) {
+	t.Parallel()
+
+	// Make second-root finish before first-root so we prove SkipReason follows
+	// depends_on declaration order rather than completion order.
+	secondFinished := make(chan struct{})
+	var (
+		mu     sync.Mutex
+		probed []string
+	)
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var ticks atomic.Int64
+
+	r := runner{
+		jitter: zeroJitter,
+		now: func() time.Time {
+			return base.Add(time.Duration(ticks.Add(1)) * time.Millisecond)
+		},
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			name := strings.TrimPrefix(req.URL.Path, "/")
+			mu.Lock()
+			probed = append(probed, name)
+			mu.Unlock()
+
+			switch name {
+			case "first-root":
+				<-secondFinished
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			case "second-root":
+				defer close(secondFinished)
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			case "passing-root":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			default:
+				t.Errorf("unexpected probe for skipped target %q", name)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+		},
+	}
+
+	plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: disabled-target
+    url: http://example.com/disabled-target
+    disabled: true
+  - name: first-root
+    url: http://example.com/first-root
+    assertions:
+      - status == 200
+  - name: second-root
+    url: http://example.com/second-root
+    assertions:
+      - status == 200
+  - name: passing-root
+    url: http://example.com/passing-root
+    assertions:
+      - status == 200
+  - name: after-both
+    url: http://example.com/after-both
+    method: PUT
+    tags:
+      stage: update
+    depends_on:
+      - passing-root
+      - first-root
+      - second-root
+  - name: after-skipped
+    url: http://example.com/after-skipped
+    method: DELETE
+    depends_on:
+      - after-both
+      - second-root
+`))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+
+	var published []string
+	summary := r.execute(t.Context(), plan, func(res Result) {
+		published = append(published, res.Name)
+	})
+
+	if summary.Total != 6 || summary.Passed != 1 || summary.Failed != 2 || summary.Skipped != 3 {
+		t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (6, 1, 2, 3)",
+			summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+	}
+
+	wantProbed := []string{"first-root", "passing-root", "second-root"}
+	if diff := cmp.Diff(wantProbed, probed, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("probed targets mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantProbed, published, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("published targets mismatch (-want +got):\n%s", diff)
+	}
+
+	if len(summary.SkippedResults) != 3 {
+		t.Fatalf("len(summary.SkippedResults) = %d, want 3", len(summary.SkippedResults))
+	}
+	if got, want := summary.SkippedResults[0].Name, "disabled-target"; got != want {
+		t.Errorf("SkippedResults[0].Name = %q, want %q (disabled targets must precede dependency skips)", got, want)
+	}
+	if got, want := summary.SkippedResults[0].SkipReason, "target disabled"; got != want {
+		t.Errorf("SkippedResults[0].SkipReason = %q, want %q", got, want)
+	}
+
+	wantAfterBoth := Result{
+		Name:       "after-both",
+		URL:        "http://example.com/after-both",
+		Method:     http.MethodPut,
+		SkipReason: `dependency "first-root" failed`,
+		Tags:       map[string]string{"stage": "update"},
+	}
+	if diff := cmp.Diff(wantAfterBoth, summary.SkippedResults[1], cmpopts.IgnoreFields(Result{}, "Timestamp")); diff != "" {
+		t.Errorf("SkippedResults[1] mismatch (-want +got):\n%s", diff)
+	}
+	if summary.SkippedResults[1].Timestamp.IsZero() {
+		t.Error("SkippedResults[1].Timestamp is zero, want stamped clock value")
+	}
+
+	wantAfterSkipped := Result{
+		Name:       "after-skipped",
+		URL:        "http://example.com/after-skipped",
+		Method:     http.MethodDelete,
+		SkipReason: `dependency "after-both" skipped`,
+	}
+	if diff := cmp.Diff(wantAfterSkipped, summary.SkippedResults[2], cmpopts.IgnoreFields(Result{}, "Timestamp")); diff != "" {
+		t.Errorf("SkippedResults[2] mismatch (-want +got):\n%s", diff)
+	}
+	if summary.SkippedResults[2].Timestamp.IsZero() {
+		t.Error("SkippedResults[2].Timestamp is zero, want stamped clock value")
+	}
+}
+
+func TestExecuteAlwaysRunProbesAfterUpstreamFailureAndSkip(t *testing.T) {
+	t.Parallel()
+
+	releaseSlow := make(chan struct{})
+	slowEntered := make(chan struct{}, 1)
+	var (
+		mu             sync.Mutex
+		started, ended = make(map[string]int), make(map[string]int)
+		seq            int
+	)
+
+	r := runner{
+		jitter: zeroJitter,
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			name := strings.TrimPrefix(req.URL.Path, "/")
+			mu.Lock()
+			seq++
+			started[name] = seq
+			mu.Unlock()
+
+			status := http.StatusOK
+			switch name {
+			case "create":
+				status = http.StatusInternalServerError
+			case "slow-root":
+				slowEntered <- struct{}{}
+				<-releaseSlow
+			case "update":
+				t.Errorf("unexpected probe for skipped target %q", name)
+			}
+
+			mu.Lock()
+			seq++
+			ended[name] = seq
+			mu.Unlock()
+
+			return &http.Response{
+				StatusCode: status,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		},
+	}
+
+	plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: create
+    url: http://example.com/create
+    method: POST
+    assertions:
+      - status == 200
+  - name: slow-root
+    url: http://example.com/slow-root
+  - name: update
+    url: http://example.com/update
+    method: PUT
+    depends_on:
+      - create
+  - name: cleanup
+    url: http://example.com/cleanup
+    method: DELETE
+    depends_on:
+      - create
+      - update
+      - slow-root
+    always_run: true
+  - name: after-cleanup
+    url: http://example.com/after-cleanup
+    depends_on:
+      - cleanup
+`))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+
+	var published []string
+	done := make(chan Summary, 1)
+	go func() {
+		done <- r.execute(t.Context(), plan, func(res Result) {
+			published = append(published, res.Name)
+		})
+	}()
+
+	<-slowEntered
+	close(releaseSlow)
+	summary := <-done
+
+	if summary.Total != 5 || summary.Passed != 3 || summary.Failed != 1 || summary.Skipped != 1 {
+		t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (5, 3, 1, 1)",
+			summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+	}
+	if started["cleanup"] <= ended["create"] || started["cleanup"] <= ended["slow-root"] {
+		t.Errorf("cleanup started before all dependencies settled: ended[create]=%d ended[slow-root]=%d started[cleanup]=%d",
+			ended["create"], ended["slow-root"], started["cleanup"])
+	}
+	if started["after-cleanup"] <= ended["cleanup"] {
+		t.Errorf("after-cleanup started before cleanup finished: ended[cleanup]=%d started[after-cleanup]=%d",
+			ended["cleanup"], started["after-cleanup"])
+	}
+	if len(summary.SkippedResults) != 1 || summary.SkippedResults[0].Name != "update" {
+		t.Fatalf("SkippedResults = %+v, want single skipped target \"update\"", summary.SkippedResults)
+	}
+	if got, want := summary.SkippedResults[0].SkipReason, `dependency "create" failed`; got != want {
+		t.Errorf("SkippedResults[0].SkipReason = %q, want %q", got, want)
+	}
+	wantPublished := []string{"after-cleanup", "cleanup", "create", "slow-root"}
+	if diff := cmp.Diff(wantPublished, published, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("published targets mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecuteWaitsForUpstreamRetriesBeforeDependentStarts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries_then_passes", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			events   []string
+			attempts int
+		)
+		r := runner{
+			jitter: zeroJitter,
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				name := strings.TrimPrefix(req.URL.Path, "/")
+				mu.Lock()
+				defer mu.Unlock()
+				if name == "flaky" {
+					attempts++
+					events = append(events, fmt.Sprintf("flaky:%d", attempts))
+					if attempts < 3 {
+						return &http.Response{
+							StatusCode: http.StatusInternalServerError,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("")),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				}
+				events = append(events, name)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			},
+		}
+
+		plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: flaky
+    url: http://example.com/flaky
+    retries: 2
+    assertions:
+      - status == 200
+  - name: downstream
+    url: http://example.com/downstream
+    depends_on:
+      - flaky
+`))
+		if err != nil {
+			t.Fatalf("Setup: Prepare(): %v", err)
+		}
+
+		summary := r.execute(t.Context(), plan, nil)
+		if summary.Total != 2 || summary.Passed != 2 || summary.Failed != 0 || summary.Skipped != 0 {
+			t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (2, 2, 0, 0)",
+				summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+		}
+		wantEvents := []string{"flaky:1", "flaky:2", "flaky:3", "downstream"}
+		if diff := cmp.Diff(wantEvents, events); diff != "" {
+			t.Errorf("events mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("retries_exhausted_before_cleanup", func(t *testing.T) {
+		t.Parallel()
+		var (
+			mu       sync.Mutex
+			events   []string
+			attempts int
+		)
+		r := runner{
+			jitter: zeroJitter,
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				name := strings.TrimPrefix(req.URL.Path, "/")
+				mu.Lock()
+				defer mu.Unlock()
+				if name == "flaky" {
+					attempts++
+					events = append(events, fmt.Sprintf("flaky:%d", attempts))
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				}
+				events = append(events, name)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			},
+		}
+
+		plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: flaky
+    url: http://example.com/flaky
+    retries: 2
+    assertions:
+      - status == 200
+  - name: skipped-step
+    url: http://example.com/skipped-step
+    depends_on:
+      - flaky
+  - name: cleanup
+    url: http://example.com/cleanup
+    depends_on:
+      - flaky
+    always_run: true
+`))
+		if err != nil {
+			t.Fatalf("Setup: Prepare(): %v", err)
+		}
+
+		summary := r.execute(t.Context(), plan, nil)
+		if summary.Total != 3 || summary.Passed != 1 || summary.Failed != 1 || summary.Skipped != 1 {
+			t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (3, 1, 1, 1)",
+				summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+		}
+		wantEvents := []string{"flaky:1", "flaky:2", "flaky:3", "cleanup"}
+		if diff := cmp.Diff(wantEvents, events); diff != "" {
+			t.Errorf("events mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestExecuteAppliesJitterOnlyToRootTargets(t *testing.T) {
+	t.Parallel()
+
+	var jitterCalls atomic.Int32
+	r := runner{
+		jitter: func() time.Duration {
+			jitterCalls.Add(1)
+			return 0
+		},
+		roundTrip: func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		},
+	}
+
+	plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: root-a
+    url: http://example.com/root-a
+  - name: root-b
+    url: http://example.com/root-b
+  - name: mid
+    url: http://example.com/mid
+    depends_on:
+      - root-a
+  - name: leaf
+    url: http://example.com/leaf
+    depends_on:
+      - mid
+      - root-b
+  - name: cleanup
+    url: http://example.com/cleanup
+    depends_on:
+      - leaf
+    always_run: true
+  - name: disabled-root
+    url: http://example.com/disabled
+    disabled: true
+`))
+	if err != nil {
+		t.Fatalf("Setup: Prepare(): %v", err)
+	}
+
+	summary := r.execute(t.Context(), plan, nil)
+	if summary.Total != 6 || summary.Passed != 5 || summary.Failed != 0 || summary.Skipped != 1 {
+		t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (6, 5, 0, 1)",
+			summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+	}
+	if got, want := jitterCalls.Load(), int32(2); got != want {
+		t.Errorf("jitter calls = %d, want %d (roots only)", got, want)
+	}
+}
+
+func TestExecuteContextCancellationStopsDependentAndAlwaysRunTargets(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pre_canceled", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		var (
+			httpAttempts atomic.Int32
+			jitterCalls  atomic.Int32
+		)
+		r := runner{
+			jitter: func() time.Duration {
+				jitterCalls.Add(1)
+				return 10 * time.Second
+			},
+			roundTrip: func(*http.Request) (*http.Response, error) {
+				httpAttempts.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			},
+		}
+
+		plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: root
+    url: http://example.com/root
+  - name: normal-dep
+    url: http://example.com/normal-dep
+    depends_on:
+      - root
+  - name: cleanup
+    url: http://example.com/cleanup
+    depends_on:
+      - root
+      - normal-dep
+    always_run: true
+`))
+		if err != nil {
+			t.Fatalf("Setup: Prepare(): %v", err)
+		}
+
+		var published []string
+		summary := r.execute(ctx, plan, func(res Result) {
+			published = append(published, res.Name)
+		})
+
+		if got := httpAttempts.Load(); got != 0 {
+			t.Errorf("HTTP attempts = %d, want 0", got)
+		}
+		if got, want := jitterCalls.Load(), int32(1); got != want {
+			t.Errorf("jitter calls = %d, want %d", got, want)
+		}
+		if summary.Total != 3 || summary.Passed != 0 || summary.Failed != 2 || summary.Skipped != 1 {
+			t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (3, 0, 2, 1)",
+				summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+		}
+		if len(summary.SkippedResults) != 1 || summary.SkippedResults[0].Name != "normal-dep" {
+			t.Fatalf("SkippedResults = %+v, want single skipped target \"normal-dep\"", summary.SkippedResults)
+		}
+		if got, want := summary.SkippedResults[0].SkipReason, `dependency "root" failed`; got != want {
+			t.Errorf("SkippedResults[0].SkipReason = %q, want %q", got, want)
+		}
+		if diff := cmp.Diff([]string{"cleanup", "root"}, published, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+			t.Errorf("published targets mismatch (-want +got):\n%s", diff)
+		}
+		for _, res := range summary.Results {
+			if res.Up {
+				t.Errorf("target %q Up = true, want false", res.Name)
+			}
+			if !strings.Contains(res.Error, "context canceled") {
+				t.Errorf("target %q Error = %q, want substring %q", res.Name, res.Error, "context canceled")
+			}
+		}
+	})
+
+	t.Run("canceled_after_root_passes", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var httpAttempts atomic.Int32
+		r := runner{
+			jitter: zeroJitter,
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				httpAttempts.Add(1)
+				if strings.TrimPrefix(req.URL.Path, "/") == "root" {
+					cancel()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				}
+				t.Errorf("unexpected HTTP attempt for %s after cancellation", req.URL.Path)
+				return nil, req.Context().Err()
+			},
+		}
+
+		plan, err := Prepare(writeManifestFile(t, `targets:
+  - name: root
+    url: http://example.com/root
+  - name: normal-dep
+    url: http://example.com/normal-dep
+    depends_on:
+      - root
+  - name: cleanup
+    url: http://example.com/cleanup
+    depends_on:
+      - normal-dep
+    always_run: true
+`))
+		if err != nil {
+			t.Fatalf("Setup: Prepare(): %v", err)
+		}
+
+		summary := r.execute(ctx, plan, nil)
+		if got, want := httpAttempts.Load(), int32(1); got != want {
+			t.Errorf("HTTP attempts = %d, want %d (only root)", got, want)
+		}
+		if summary.Total != 3 || summary.Passed != 1 || summary.Failed != 2 || summary.Skipped != 0 {
+			t.Fatalf("summary counts (Total, Passed, Failed, Skipped) = (%d, %d, %d, %d), want (3, 1, 2, 0)",
+				summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+		}
+		resultsByName := make(map[string]Result, len(summary.Results))
+		for _, res := range summary.Results {
+			resultsByName[res.Name] = res
+		}
+		if !resultsByName["root"].Up {
+			t.Errorf("root Up = false, want true")
+		}
+		for _, name := range []string{"normal-dep", "cleanup"} {
+			res := resultsByName[name]
+			if res.Up {
+				t.Errorf("%s Up = true, want false", name)
+			}
+			if !strings.Contains(res.Error, "context canceled") {
+				t.Errorf("%s Error = %q, want substring %q", name, res.Error, "context canceled")
+			}
+		}
+	})
+}
+
+func TestExecuteRandomDAGPropertyInvariants(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(133, 202604))
+	concurrencies := []int{0, 1, 2, 3, 4}
+
+	for trial := range 150 {
+		n := 1 + rng.IntN(12)
+		numDisabled := rng.IntN(4)
+
+		// Build a random DAG in shuffled manifest order to cover forward references.
+		order := rng.Perm(n)
+		deps := make([][]int, n)
+		edgePercent := 15 + rng.IntN(50)
+		for pos := range n {
+			u := order[pos]
+			for prev := range pos {
+				v := order[prev]
+				if rng.IntN(100) < edgePercent {
+					deps[u] = append(deps[u], v)
+				}
+			}
+			rng.Shuffle(len(deps[u]), func(a, b int) {
+				deps[u][a], deps[u][b] = deps[u][b], deps[u][a]
+			})
+		}
+
+		shouldPass := make([]bool, n)
+		alwaysRun := make([]bool, n)
+		retries := make([]int, n)
+		rootCount := 0
+		for i := range n {
+			shouldPass[i] = rng.IntN(100) < 65
+			retries[i] = rng.IntN(3)
+			if len(deps[i]) == 0 {
+				rootCount++
+			} else if rng.IntN(100) < 30 {
+				alwaysRun[i] = true
+			}
+		}
+
+		// Independent oracle evaluated in topological order.
+		oracleRan := make([]bool, n)
+		oraclePassed := make([]bool, n)
+		oracleSkipReason := make([]string, n)
+		wantPassed, wantFailed, wantDepSkipped := 0, 0, 0
+		for _, u := range order {
+			firstBadReason := ""
+			for _, dep := range deps[u] {
+				if !oracleRan[dep] {
+					firstBadReason = fmt.Sprintf("dependency \"t%d\" skipped", dep)
+					break
+				}
+				if !oraclePassed[dep] {
+					firstBadReason = fmt.Sprintf("dependency \"t%d\" failed", dep)
+					break
+				}
+			}
+			if firstBadReason == "" || alwaysRun[u] {
+				oracleRan[u] = true
+				oraclePassed[u] = shouldPass[u]
+				if shouldPass[u] {
+					wantPassed++
+				} else {
+					wantFailed++
+				}
+			} else {
+				oracleSkipReason[u] = firstBadReason
+				wantDepSkipped++
+			}
+		}
+
+		var b strings.Builder
+		b.WriteString("targets:\n")
+		for i := range n {
+			fmt.Fprintf(&b, "  - name: t%d\n    url: http://example.com/t%d\n    retries: %d\n    assertions:\n      - status == 200\n", i, i, retries[i])
+			if len(deps[i]) > 0 {
+				b.WriteString("    depends_on:\n")
+				for _, dep := range deps[i] {
+					fmt.Fprintf(&b, "      - t%d\n", dep)
+				}
+			}
+			if alwaysRun[i] {
+				b.WriteString("    always_run: true\n")
+			}
+		}
+		for d := range numDisabled {
+			fmt.Fprintf(&b, "  - name: disabled-%d\n    url: http://example.com/disabled-%d\n    disabled: true\n", d, d)
+			if n > 0 && rng.IntN(2) == 0 {
+				fmt.Fprintf(&b, "    depends_on:\n      - t%d\n", rng.IntN(n))
+			}
+		}
+
+		plan, err := Prepare(writeManifestFile(t, b.String()))
+		if err != nil {
+			t.Fatalf("trial %d: Prepare() returned unexpected error: %v\nmanifest:\n%s", trial, err, b.String())
+		}
+
+		var (
+			mu          sync.Mutex
+			seq         int
+			startSeq    = make(map[string]int, n)
+			endSeq      = make(map[string]int, n)
+			jitterCalls atomic.Int32
+		)
+
+		r := runner{
+			maxConcurrency: concurrencies[rng.IntN(len(concurrencies))],
+			jitter: func() time.Duration {
+				jitterCalls.Add(1)
+				return 0
+			},
+			roundTrip: func(req *http.Request) (*http.Response, error) {
+				name := strings.TrimPrefix(req.URL.Path, "/")
+				mu.Lock()
+				seq++
+				if _, seen := startSeq[name]; !seen {
+					startSeq[name] = seq
+				}
+				mu.Unlock()
+
+				var idx int
+				if _, scanErr := fmt.Sscanf(name, "t%d", &idx); scanErr != nil {
+					t.Errorf("trial %d: unexpected request path %q", trial, req.URL.Path)
+				}
+				status := http.StatusInternalServerError
+				if shouldPass[idx] {
+					status = http.StatusOK
+				}
+
+				mu.Lock()
+				seq++
+				endSeq[name] = seq
+				mu.Unlock()
+
+				return &http.Response{
+					StatusCode: status,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			},
+		}
+
+		var published []string
+		summary := r.execute(t.Context(), plan, func(res Result) {
+			published = append(published, res.Name)
+		})
+
+		wantTotal := n + numDisabled
+		wantSkipped := numDisabled + wantDepSkipped
+		if summary.Total != wantTotal || summary.Passed+summary.Failed+summary.Skipped != summary.Total {
+			t.Fatalf("trial %d: invalid totals: Total=%d Passed=%d Failed=%d Skipped=%d",
+				trial, summary.Total, summary.Passed, summary.Failed, summary.Skipped)
+		}
+		if summary.Passed != wantPassed || summary.Failed != wantFailed || summary.Skipped != wantSkipped {
+			t.Fatalf("trial %d: counts (Passed, Failed, Skipped) = (%d, %d, %d), want (%d, %d, %d)",
+				trial, summary.Passed, summary.Failed, summary.Skipped, wantPassed, wantFailed, wantSkipped)
+		}
+		if got, want := int(jitterCalls.Load()), rootCount; got != want {
+			t.Errorf("trial %d: jitter calls = %d, want %d", trial, got, want)
+		}
+
+		seenProbed := make(map[string]Result, len(summary.Results))
+		for _, res := range summary.Results {
+			if _, dup := seenProbed[res.Name]; dup {
+				t.Errorf("trial %d: duplicate result for %q", trial, res.Name)
+			}
+			seenProbed[res.Name] = res
+		}
+
+		seenSkipped := make(map[string]Result, len(summary.SkippedResults))
+		for i, res := range summary.SkippedResults {
+			if _, dup := seenSkipped[res.Name]; dup {
+				t.Errorf("trial %d: duplicate skipped result for %q", trial, res.Name)
+			}
+			seenSkipped[res.Name] = res
+			if i < numDisabled && res.SkipReason != "target disabled" {
+				t.Errorf("trial %d: SkippedResults[%d] (%s) SkipReason = %q, want %q", trial, i, res.Name, res.SkipReason, "target disabled")
+			}
+		}
+
+		var wantPublished []string
+		for i := range n {
+			name := fmt.Sprintf("t%d", i)
+			res, ran := seenProbed[name]
+			skipRes, skipped := seenSkipped[name]
+			if ran == skipped {
+				t.Fatalf("trial %d: target %s ran=%v skipped=%v, want exactly one", trial, name, ran, skipped)
+			}
+			if ran != oracleRan[i] {
+				t.Errorf("trial %d: target %s ran=%v, want %v", trial, name, ran, oracleRan[i])
+			}
+			if ran {
+				wantPublished = append(wantPublished, name)
+				if res.Up != oraclePassed[i] {
+					t.Errorf("trial %d: target %s Up=%v, want %v", trial, name, res.Up, oraclePassed[i])
+				}
+				for _, dep := range deps[i] {
+					depName := fmt.Sprintf("t%d", dep)
+					if oracleRan[dep] && startSeq[name] <= endSeq[depName] {
+						t.Errorf("trial %d: target %s started at %d before dependency %s ended at %d",
+							trial, name, startSeq[name], depName, endSeq[depName])
+					}
+				}
+			} else if skipRes.SkipReason != oracleSkipReason[i] {
+				t.Errorf("trial %d: target %s SkipReason = %q, want %q", trial, name, skipRes.SkipReason, oracleSkipReason[i])
+			}
+		}
+
+		if diff := cmp.Diff(wantPublished, published, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+			t.Errorf("trial %d: published names mismatch (-want +got):\n%s", trial, diff)
+		}
+	}
+}
+
+func TestExecuteDependencyFreeDifferential(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(133, 202605))
+	methods := []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete}
+	concurrencies := []int{0, 1, 2, 4}
+
+	sortResults := cmpopts.SortSlices(func(a, b Result) bool { return a.Name < b.Name })
+	sortStrings := cmpopts.SortSlices(func(a, b string) bool { return a < b })
+	ignoreTiming := cmpopts.IgnoreFields(Result{}, "Timestamp", "LatencyMS")
+
+	for trial := range 60 {
+		n := 1 + rng.IntN(10)
+		numDisabled := rng.IntN(4)
+		shouldPass := make(map[string]bool, n)
+
+		var b strings.Builder
+		b.WriteString("targets:\n")
+		for i := range n {
+			name := fmt.Sprintf("t%d", i)
+			shouldPass[name] = rng.IntN(2) == 0
+			fmt.Fprintf(&b, "  - name: %s\n    url: http://example.com/%s\n    method: %s\n    retries: %d\n    tags:\n      idx: \"%d\"\n    assertions:\n      - status == 200\n",
+				name, name, methods[rng.IntN(len(methods))], rng.IntN(3), i)
+		}
+		for d := range numDisabled {
+			fmt.Fprintf(&b, "  - name: disabled-%d\n    url: http://example.com/disabled-%d\n    method: %s\n    disabled: true\n",
+				d, d, methods[rng.IntN(len(methods))])
+		}
+
+		plan, err := Prepare(writeManifestFile(t, b.String()))
+		if err != nil {
+			t.Fatalf("trial %d: Prepare(): %v", trial, err)
+		}
+
+		newRoundTrip := func() func(*http.Request) (*http.Response, error) {
+			return func(req *http.Request) (*http.Response, error) {
+				name := strings.TrimPrefix(req.URL.Path, "/")
+				status := http.StatusInternalServerError
+				if shouldPass[name] {
+					status = http.StatusOK
+				}
+				return &http.Response{
+					StatusCode: status,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+		}
+
+		maxConc := concurrencies[rng.IntN(len(concurrencies))]
+		var gotJitter atomic.Int32
+		gotRunner := runner{
+			maxConcurrency: maxConc,
+			jitter: func() time.Duration {
+				gotJitter.Add(1)
+				return 0
+			},
+			roundTrip: newRoundTrip(),
+		}
+		var gotPublished []string
+		gotSummary := gotRunner.execute(t.Context(), plan, func(res Result) {
+			gotPublished = append(gotPublished, res.Name)
+		})
+
+		// Reference flat execution for dependency-free manifests.
+		var wantJitter atomic.Int32
+		wantRunner := runner{
+			maxConcurrency: maxConc,
+			jitter: func() time.Duration {
+				wantJitter.Add(1)
+				return 0
+			},
+			roundTrip: newRoundTrip(),
+		}
+		var wantPublished []string
+		wantSummary := referenceFlatExecute(t.Context(), wantRunner, plan, func(res Result) {
+			wantPublished = append(wantPublished, res.Name)
+		})
+
+		if diff := cmp.Diff(wantSummary, gotSummary, cmpopts.IgnoreFields(Summary{}, "Duration"), sortResults, ignoreTiming); diff != "" {
+			t.Errorf("trial %d: summary mismatch vs flat reference (-want +got):\n%s", trial, diff)
+		}
+		if diff := cmp.Diff(wantPublished, gotPublished, sortStrings); diff != "" {
+			t.Errorf("trial %d: published names mismatch vs flat reference (-want +got):\n%s", trial, diff)
+		}
+		if gotJitter.Load() != wantJitter.Load() {
+			t.Errorf("trial %d: jitter calls = %d, want %d", trial, gotJitter.Load(), wantJitter.Load())
+		}
+	}
+}
+
+func referenceFlatExecute(ctx context.Context, r runner, plan Plan, publish func(Result)) Summary {
+	now := time.Now
+	summary := Summary{
+		Total:   plan.total,
+		Skipped: len(plan.skipped),
+	}
+	for _, target := range plan.skipped {
+		summary.SkippedResults = append(summary.SkippedResults, Result{
+			Name:       target.name,
+			URL:        target.url,
+			Method:     target.method,
+			SkipReason: "target disabled",
+			Timestamp:  now(),
+			Tags:       target.tags,
+		})
+	}
+	clients, cleanup := r.buildClients(plan.enabled)
+	defer cleanup()
+	for _, target := range plan.enabled {
+		res := runTarget(ctx, target, clients[target.clientKey], now, r.jitter)
+		summary.Results = append(summary.Results, res)
+		if res.Up {
+			summary.Passed++
+		} else {
+			summary.Failed++
+		}
+		if publish != nil {
+			publish(res)
+		}
+	}
+	return summary
+}
