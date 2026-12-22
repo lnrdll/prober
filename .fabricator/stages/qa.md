@@ -2,7 +2,7 @@
 name: qa
 agent: factory-verify
 harness: antigravity
-model: gemini-4-hydrogen
+model: gemini-helium
 effort: medium
 mode: bypassPermissions
 maxParallel: 5
