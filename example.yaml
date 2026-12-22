@@ -6,6 +6,7 @@
 # - request headers
 # - CEL assertions against status, headers, latency, TLS metadata, and body text
 # - tags for downstream outputs
+# - ordered dependencies with `depends_on` and an `always_run` cleanup target
 # - one disabled target to demonstrate `disabled`, `body`, and `ssl_skip_verify`
 #
 # Note: `body` assertions operate on the first 1024 bytes of the response body,
@@ -74,6 +75,52 @@ targets:
       service: sampleapis
       dataset: coffee
       locale: sv
+
+  # This dependent target waits for `hot-coffee-menu` to settle and starts
+  # immediately without startup stagger. If `hot-coffee-menu` fails, this
+  # target becomes a skipped target instead of sending an HTTP request.
+  - name: hot-coffee-followup
+    url: https://api.sampleapis.com/coffee/hot
+    method: GET
+    timeout: 15
+    retries: 0
+    depends_on:
+      - hot-coffee-menu
+    headers:
+      Accept: application/json
+      X-Prober-Example: coffee-followup
+    assertions:
+      - status == 200
+      - headers["Content-Type"].contains("application/json")
+      - body.contains("\"Latte\"")
+      - latency_ms < 5000
+    tags:
+      service: sampleapis
+      dataset: coffee
+      step: followup
+
+  # This cleanup target waits for both upstream coffee checks to settle and
+  # still runs with `always_run: true` even when a dependency fails or is
+  # skipped. In a stateful lifecycle suite, this step is typically a DELETE
+  # request.
+  - name: hot-coffee-cleanup
+    url: https://api.sampleapis.com/coffee/hot
+    method: GET
+    timeout: 15
+    retries: 0
+    depends_on:
+      - hot-coffee-menu
+      - hot-coffee-followup
+    always_run: true
+    headers:
+      Accept: application/json
+      X-Prober-Example: coffee-cleanup
+    assertions:
+      - status == 200
+    tags:
+      service: sampleapis
+      dataset: coffee
+      step: cleanup
 
   # Omitting assertions demonstrates the default assertion:
   #   status >= 200 && status < 400
