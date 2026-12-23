@@ -45,7 +45,7 @@ go mod tidy
 [tasks.run]
 description = "(r) Run application locally"
 alias = "r"
-dir = "{{ config_root }}/cmd"
+dir = "{{ config_root }}"
 run = "go run main.go"
 
 [tasks.lint]
