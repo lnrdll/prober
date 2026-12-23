@@ -50,7 +50,7 @@ For a hard bug, build a tight feedback loop first: one command you have already 
 
 - Run every test command under a timeout. Run single files and the typecheck as you go, the full suite and every quality gate once at the end. Do not add cache-busting flags to a test task to chase a flaky test; pass them by hand once.
 - Report each check as the exact command and its result. A check you neither ran nor read is a check that failed.
-- Do not declare the work done on a red suite. If something was red before you started, prove it against the merge-base and say so plainly.
+- Do not declare the work done on a red suite. Never rerun a failing test hoping it passes: inspect the failure first, and change code before running it again. If something was red or flaky before you started, prove it against the merge-base and say so plainly.
 - Never lower the bar to go green: no new suppression, skipped or focused test, loosened assertion or lowered threshold unless the request asks for it by name.
 - Never run a tool in a mode that rewrites dependencies or a lockfile. Scan only services you started locally.
 
@@ -100,7 +100,7 @@ When you edit this file, a skill or any document an agent reads: cache only what
 
 - `mise.toml` declares the Go toolchain and tasks. Run `mise run quality` before finishing work, and read `mise.toml` for the individual tasks. If `mise run vuln` cannot reach the Go vulnerability database offline, report that in the verification outcomes.
 - `.github/workflows/ci.yml` only runs `release-builds` on published releases and runs no tests or linters on pushes or pull requests. Local `mise` tasks are the only automated checks.
-- Run the CLI from the repository root with `go run main.go`. `mise run run` fails because `mise.toml` sets its working directory to `cmd` while `main.go` lives at the repository root.
+- Run the CLI from the repository root with `mise run run` or `go run main.go`.
 - `mise run clean` deletes `go.mod` and `go.sum` along with the module cache. Leave it alone unless you intend to reinitialize the module.
 - `scripts/build-artifact.sh` and `scripts/build-all.sh` build release archives and inject `cmd.version`, `cmd.commit`, and `cmd.date` with linker flags.
 
@@ -113,11 +113,11 @@ When you edit this file, a skill or any document an agent reads: cache only what
 
 ## Testing
 
-- Package tests live beside the code in `cmd`, `internal/prober`, and `internal/output` and use `github.com/stretchr/testify`.
+- Package tests live beside the code in `cmd`, `internal/prober`, and `internal/output`. They use Go's `testing` package and `github.com/google/go-cmp/cmp` for comparisons.
 - Existing tests in `cmd` and `internal/output` that call `t.Chdir` mutate process-wide state and must stay serial. `cmd/version_test.go` injects build metadata through `newRootCmd` and runs in parallel without mutating package globals, and `cmd/cmd_test.go` passes `prober.WithoutStagger()` through `newRootCmd` to skip pre-probe stagger delays. `internal/output` tests bind and parse flags on a `pflag.FlagSet` and inject fakes through unexported `(*Flags).openWith` rather than mutating globals. Isolate new CLI tests through `cmd.NewRootCmd` or `newRootCmd` with `SetOut` and `t.TempDir`.
-- `internal/prober.Execute` sleeps for a random stagger up to 1500 milliseconds per enabled target by default. External tests pass `prober.WithoutStagger()` into `prober.Execute` or `newRootCmd` to avoid real-time waits. Inside `package prober`, tests use the unexported `runner` fields `rootCAs`, `lookupIP`, `maxConcurrency`, `jitter`, `now`, and `roundTrip`. Pass `rootCAs` built from `httptest.NewTLSServer` certificates to test verified TLS, `Host` SNI, and connection pooling through `newBaseTransport` and `newSafeDialContext`. Reserve `roundTrip` for synthetic client-deadline, body-read, SSRF-error, header-clone, and concurrency-barrier tests.
+- `internal/prober.Execute` applies a random startup stagger of up to 1500 milliseconds only to enabled targets without dependencies. External tests pass `prober.WithoutStagger()` into `prober.Execute` or `newRootCmd` to avoid real-time waits. Inside `package prober`, tests use the unexported `runner` fields `rootCAs`, `lookupIP`, `maxConcurrency`, `jitter`, `now`, and `roundTrip`. Pass `rootCAs` built from `httptest.NewTLSServer` certificates to test verified TLS, `Host` SNI, and connection pooling through `newBaseTransport` and `newSafeDialContext`. Reserve `roundTrip` for synthetic client-deadline, body-read, SSRF-error, header-clone, and concurrency-barrier tests.
 
 ## Commits and tracked build artifact
 
 - Write commit subjects in plain imperative sentence case without Conventional Commits prefixes.
-- Git tracks a compiled `prober` binary at the repository root, and `mise run build` overwrites it in place. Leave the tracked `prober` binary unchanged in commits, and pass `-o` to a temporary path when testing a locally built binary.
+- Git tracks the build artifact `prober` at the repository root, and `mise run build` overwrites it in place. Leave the tracked artifact unchanged in commits, and pass `-o` to a temporary path when testing a locally built binary.
